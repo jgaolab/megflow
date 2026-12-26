@@ -483,7 +483,8 @@ methods. Their outputs are de-duplicated and detector provenance is retained.
    * - ``psd.std_multiplier``
      - ``6``
      - Flags mean channel PSD above the across-channel mean plus this many
-       standard deviations.
+       standard deviations. Both the statistics and the reported names use
+       the channels in the MNE spectrum, excluding pre-marked bad channels.
    * - ``osl``
      - ``ref_meg: auto``, ``significance_level: 0.05``
      - Runs OSL bad-channel detection separately for magnetometers and
@@ -614,7 +615,10 @@ and may be enabled at the same time:
    * - ``find_bads_eog``
      - threshold auto, 1-10 Hz, z-score
      - Passed to MNE ICA EOG detection. ``ch_name`` may be null for automatic
-       channel selection.
+       channel selection. When MNE returns scores for multiple EOG references
+       in one call, MEGFlow keeps all returned component indices and reports
+       the correlation with the largest absolute value for each, including
+       its sign.
    * - ``find_bads_ecg``
      - threshold auto, CTPS, 8-16 Hz, z-score
      - Passed to MNE ICA ECG detection.

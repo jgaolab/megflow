@@ -94,9 +94,25 @@ threshold. Candidate intervals separated by no more than
 ``badsegnet_min_duration_sec`` are removed unless their maximum probability
 reaches ``badsegnet_short_keep_threshold``.
 
-The model window duration is read from the bundled fold configuration. Output
-intervals are converted to seconds and written as ``BAD_deepreject`` MNE
-annotations.
+The bundled BadSegNet models use **complete, non-overlapping 2-second
+windows**. The duration comes from the fold configuration, independently of
+the workflow's resting-state epoch settings. For a 5-second input, the model
+scores [0, 2) and [2, 4). It does not pad or score [4, 5). This last second
+remains in the continuous recording and other detectors may still flag it.
+An input shorter than one full window cannot be scored.
+
+For example, with the default thresholds, scores of ``0.20, 0.91, 0.22``
+mark the entire first 6 seconds. If five windows scoring ``0.05`` follow,
+then one scoring ``0.94``, the 10-second gap is included in one
+``BAD_deepreject`` annotation from 0 to 18 seconds. Six such gap windows
+would leave two separate annotations. Threshold comparisons use the same
+single precision as the model scores and include equality.
+
+For sleep recordings, a long annotation does not establish that every window
+scored highly or that the low-frequency activity is an artifact. Compare
+the waveform with the :ref:`window scores <deepreject-window-scores>`.
+Setting ``badsegnet_merge_gap_sec = 0.0`` disables gap merging but still
+allows low-threshold extension.
 
 Modes
 -----
@@ -456,3 +472,27 @@ DeepReject contributes to these artifact outputs:
 An annotation marks a time range as bad; it does not remove samples from the
 continuous FIF. ICA and epoching decide whether to exclude marked samples. See
 :ref:`bad-segment-marking` for downstream behavior.
+
+.. _deepreject-window-scores:
+
+Checking window scores and coverage
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``deepreject_summary.json`` to distinguish **unscored** time from
+**scored but not marked** time. All times below are relative to the start
+of the model input, after any internal resampling.
+
+* Check ``run_bad_segments`` first. If false, BadSegNet did not run:
+  ``artifact_probs`` is empty and the full recording is unscored.
+* ``artifact_probs`` contains one fold-averaged score per window, before
+  thresholding or merging. For zero-based index ``i`` and
+  ``d = artifact_window_duration_sec``, the window spans
+  ``[i * d, (i + 1) * d)``. The list length is ``artifact_window_count``.
+* ``artifact_scored_until_sec`` is the exclusive end of coverage.
+  ``artifact_unscored_tail_sec`` is the remaining duration. Compare covered
+  windows with ``bad_intervals`` for the final BadSegNet decision.
+
+Older summaries without window scores cannot identify why an interval grew.
+For the bundled 2-second model, if BadSegNet ran (nonempty ``artifact_folds``),
+multiply ``artifact_window_count`` by 2 seconds to estimate coverage. The
+merged ``*_bad_segments.txt`` alone does not identify unscored time.

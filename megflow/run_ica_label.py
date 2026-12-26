@@ -672,6 +672,7 @@ def main():
                         eog_indices, eog_scores = ica.find_bads_eog(
                             raw, **call_config
                         )
+                        ic_eog.extend(eog_indices)
                         logging.info(
                             "EOG indices: %s, scores: %s",
                             eog_indices,
@@ -681,10 +682,15 @@ def main():
                             f"EOG indices({ref_ch_name}):{eog_indices}"
                             f"_eog_scores:{eog_scores}"
                         )
+                        # MNE returns one score vector per EOG reference. Keep the
+                        # strongest signed correlation for each IC in the report.
+                        eog_scores = np.asarray(eog_scores, dtype=float)
+                        if eog_scores.ndim == 2:
+                            strongest = np.nan_to_num(np.abs(eog_scores)).argmax(axis=0)
+                            eog_scores = eog_scores[strongest, np.arange(eog_scores.shape[1])]
                         mne_ic_labels['index'].extend(eog_indices)
                         mne_ic_labels['labels'].extend(['EOG']*len(eog_indices))
                         mne_ic_labels['y_pred_proba'].extend(eog_scores[eog_indices])
-                        ic_eog.extend(eog_indices)
                         for component_idx in eog_indices:
                             append_component_score(
                                 scores_dict,

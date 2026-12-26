@@ -50,18 +50,21 @@ def artifact_probs_to_bad_intervals(
     if low > high:
         raise ValueError(f"hysteresis low 阈值 ({low}) 不能高于 high 阈值 ({high})")
 
+    # Compare in the same precision as the model and its initial predictions.
+    # Widening a float32 score of 0.89 to Python float puts it below 0.89.
+    above_low = p >= np.float32(low)
+    above_high = p >= np.float32(high)
     segs: List[Tuple[int, int, float]] = []
     in_low_component = False
     start = 0
     has_high = False
-    for i, prob in enumerate(p):
-        prob_f = float(prob)
-        if prob_f >= low:
+    for i, in_low in enumerate(above_low):
+        if in_low:
             if not in_low_component:
                 in_low_component = True
                 start = i
                 has_high = False
-            if prob_f >= high:
+            if above_high[i]:
                 has_high = True
         elif in_low_component:
             if has_high and i > start:
@@ -84,7 +87,7 @@ def artifact_probs_to_bad_intervals(
 
     intervals: List[Tuple[float, float]] = []
     min_dur = max(float(min_duration_sec), 0.0)
-    keep_thr = None if short_keep_threshold is None else float(short_keep_threshold)
+    keep_thr = None if short_keep_threshold is None else float(np.float32(short_keep_threshold))
     for s, e, max_prob in segs:
         onset = float(s) * dur
         end = float(e) * dur

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 import os
@@ -42,6 +43,8 @@ with mock.patch.dict(
     import meg_detect_artifacts as detect_artifacts_module
     from meg_detect_artifacts import main as detect_artifacts_main
     import tools.deepreject.preprocessing as deepreject_preprocessing
+    from tools.deepreject.config import BADSEGNET_POSTPROCESS
+    from tools.deepreject.postprocess import artifact_probs_to_bad_intervals
 
 
 DEFAULT_DEEPREJECT_PREPROC = [
@@ -82,6 +85,26 @@ class DeepRejectOptionalDependencyImportTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class BadSegNetIntervalTests(unittest.TestCase):
+    def test_threshold_equality_matches_float32_window_predictions(self):
+        high = np.float32(BADSEGNET_POSTPROCESS["hysteresis_high"])
+        below = np.nextafter(high, np.float32(0))
+        self.assertEqual(artifact_probs_to_bad_intervals(
+            [0.18, high, 0.18], duration_sec=2, **BADSEGNET_POSTPROCESS
+        ), [(0.0, 6.0)])
+        self.assertEqual(artifact_probs_to_bad_intervals(
+            [0.2, below, 0.2], duration_sec=2, **BADSEGNET_POSTPROCESS
+        ), [])
+
+    def test_low_threshold_extension_and_inclusive_ten_second_gap(self):
+        for gap, expected in [(5, [(0, 18)]), (6, [(0, 6), (18, 20)])]:
+            with self.subTest(gap_windows=gap):
+                probs = [0.2, 0.91, 0.22] + [0.05] * gap + [0.94]
+                self.assertEqual(artifact_probs_to_bad_intervals(
+                    probs, duration_sec=2, **BADSEGNET_POSTPROCESS
+                ), expected)
 
 
 class DeepRejectModelInputPreprocessingTests(unittest.TestCase):
@@ -412,6 +435,7 @@ class DeepRejectModelInputPreprocessingTests(unittest.TestCase):
                 ).info["sfreq"]
                 return SimpleNamespace(
                     backend="fake",
+                    window_duration_sec=2.0,
                     artifact_folds=np.array([], dtype=int),
                     bad_channel_folds=np.array([], dtype=int),
                     artifact_probs=np.array([]),
@@ -460,6 +484,7 @@ class DeepRejectModelInputPreprocessingTests(unittest.TestCase):
             def predict_fif(self, path, **kwargs):
                 return SimpleNamespace(
                     backend="fake",
+                    window_duration_sec=2.0,
                     artifact_folds=np.array([], dtype=int),
                     bad_channel_folds=np.array([], dtype=int),
                     artifact_probs=np.array([]),
@@ -582,6 +607,7 @@ class DeepRejectModelInputPreprocessingTests(unittest.TestCase):
     def _empty_prediction():
         return SimpleNamespace(
             backend="fake",
+            window_duration_sec=2.0,
             artifact_folds=np.array([], dtype=int),
             bad_channel_folds=np.array([], dtype=int),
             artifact_probs=np.array([]),
@@ -590,6 +616,40 @@ class DeepRejectModelInputPreprocessingTests(unittest.TestCase):
             bad_channel_pred=np.array([], dtype=int),
             bad_channel_probs=None,
         )
+
+    def test_window_scores_distinguish_unscored_tail_and_disabled_badsegnet(self):
+        raw = self._raw(sfreq=250.0, duration=5.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test_raw.fif"
+            raw.save(path, verbose=False)
+            record = deepreject_preprocessing.load_single_fif_record(
+                path, None, None, None, 1.0, 1.0, window_duration_sec=2.0
+            )
+            self.assertEqual(record["window_array"].shape, (2, 2, 500))
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled), mock.patch.object(
+                    detect_artifacts_module, "DeepRejectPredictor"
+                ) as predictor:
+                    prediction = self._empty_prediction()
+                    # The runtime allocates zeros even when BadSegNet is disabled.
+                    prediction.artifact_probs = np.array([0.0, 0.25]) if enabled else np.zeros(2)
+                    if enabled:
+                        prediction.artifact_folds = np.array([0])
+                    predictor.return_value = SimpleNamespace(
+                        predict_fif=mock.Mock(return_value=prediction)
+                    )
+                    cfg = {"enabled": True, "run_bad_segments": enabled, "preproc": False}
+                    detect_artifacts_module.run_deepreject_detection(
+                        raw, path, {"deepreject": cfg}, tmp
+                    )
+                    summary = json.loads((Path(tmp) / "deepreject_summary.json").read_text())
+                    self.assertEqual(summary["bad_intervals"], [])
+                    self.assertEqual(summary["run_bad_segments"], enabled)
+                    self.assertEqual(summary["artifact_window_duration_sec"], 2.0)
+                    self.assertEqual(summary["artifact_window_count"], 2 if enabled else 0)
+                    self.assertEqual(summary["artifact_probs"], [0.0, 0.25] if enabled else [])
+                    self.assertEqual(summary["artifact_scored_until_sec"], 4.0 if enabled else 0.0)
+                    self.assertEqual(summary["artifact_unscored_tail_sec"], 1.0 if enabled else 5.0)
 
     def _run_with_simulated_split(self, tmpdir, *, fail_prediction=False, keep=False):
         raw = self._raw(sfreq=250.0, duration=4.0)
@@ -746,6 +806,33 @@ class DeepRejectRuntimeParallelismTests(unittest.TestCase):
                     self._resolve_image_jobs(requested, runtime_cpus),
                     expected,
                 )
+
+
+class PsdChannelMappingTests(unittest.TestCase):
+    def test_psd_names_and_provenance_ignore_auxiliary_and_preexisting_bad_rows(self):
+        names = ["STI 014"] + [f"MEG {i:03d}" for i in range(1, 42)]
+        info = mne.create_info(names, 100.0, ["stim"] + ["mag"] * 41)
+        data = np.random.default_rng(42).standard_normal((len(names), 1000)) * 1e-12
+        data[1] *= 1000  # A pre-existing bad channel must stay out of the PSD statistics.
+        data[-1] *= 100
+        raw = RawArray(data, info, verbose=False)
+        raw.info["bads"] = ["MEG 001"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "test_raw.fif"
+            raw.save(path, verbose=False)
+            detect_artifacts_main(Namespace(
+                input=str(path), output=tmp, annot=False,
+                config="find_bad_channels: {psd: {std_multiplier: 6}}",
+            ))
+            self.assertEqual(
+                (root / "test_raw_bad_channels.txt").read_text().splitlines(),
+                ["MEG 001", "MEG 041"],
+            )
+            payload = json.loads((root / "test_raw_bad_channels_description.json").read_text())
+            sources = {row["channel"]: row["sources"] for row in payload["bad_channels"]}
+            self.assertEqual(sources["MEG 041"], ["PSD outlier"])
+            self.assertNotIn("PSD outlier", sources["MEG 001"])
 
 
 class ArtifactMaskGenerationTests(unittest.TestCase):

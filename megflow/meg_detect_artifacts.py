@@ -327,11 +327,15 @@ def find_bad_channels(raw, config, *, return_sources=False, source_map=None):
     # PSD method
     if config.get("psd", None):
         std_multiplier = config["psd"].get("std_multiplier",6)
-        ch_names = raw.info['ch_names']
-        psd = raw.compute_psd().get_data()
+        # Exclude pre-marked bads at selection time so names match PSD rows.
+        spectrum = raw.compute_psd(exclude="bads")
+        psd = spectrum.get_data()
         ch_mean_psd = psd.mean(axis=1)
         total_mean, total_std = ch_mean_psd.mean(), ch_mean_psd.std()
-        bad_psd_channels = [ch_names[i] for i in range(len(ch_mean_psd)) if ch_mean_psd[i] > (total_mean + std_multiplier * total_std)]
+        threshold = total_mean + std_multiplier * total_std
+        bad_psd_channels = [
+            spectrum.ch_names[i] for i in np.flatnonzero(ch_mean_psd > threshold)
+        ]
         bad_channels.extend(bad_psd_channels)
         _record_bad_channel_sources(source_map, bad_psd_channels, "PSD outlier")
         print("psd bad channels:", bad_psd_channels)
@@ -623,6 +627,7 @@ def _prepare_deepreject_input(raw, input_path, output_dir, deep_config):
         raw,
         deep_config.get("preproc"),
     )
+    preprocessing_summary["model_duration_sec"] = model_raw.n_times / float(model_raw.info["sfreq"])
     preprocessing_enabled = preprocessing_summary["recipe_source"] != "disabled"
     if not pick_meg_only and not preprocessing_enabled:
         return Path(input_path), None, {
@@ -755,6 +760,7 @@ def run_deepreject_detection(raw, input_path, config, output_dir):
 
     try:
         predictor = DeepRejectPredictor(**predictor_kwargs)
+        run_bad_segments = _config_bool(deep_config.get("run_bad_segments"), True)
         pred = predictor.predict_fif(
             Path(prediction_input_path),
             category=category,
@@ -762,9 +768,7 @@ def run_deepreject_detection(raw, input_path, config, output_dir):
             pick_exclude_marked_bads=_config_bool(
                 deep_config.get("pick_exclude_marked_bads"), False
             ),
-            run_bad_segments=_config_bool(
-                deep_config.get("run_bad_segments"), True
-            ),
+            run_bad_segments=run_bad_segments,
             run_bad_channels=_config_bool(
                 deep_config.get("run_bad_channels"), True
             ),
@@ -793,6 +797,11 @@ def run_deepreject_detection(raw, input_path, config, output_dir):
             orig_time=raw.annotations.orig_time,
         )
 
+        # The channel-only runtime returns zero placeholders, not segment scores.
+        probs = np.asarray(pred.artifact_probs).reshape(-1).tolist() if run_bad_segments else []
+        window_sec = float(pred.window_duration_sec)
+        duration_sec = input_summary["input_preprocessing"]["model_duration_sec"]
+        scored_until = min(len(probs) * window_sec, duration_sec)
         summary = {
             "enabled": True,
             "backend": pred.backend,
@@ -818,7 +827,12 @@ def run_deepreject_detection(raw, input_path, config, output_dir):
             "category": category,
             "dataset": dataset,
             "input_preprocessing": input_summary["input_preprocessing"],
-            "artifact_window_count": int(np.asarray(pred.artifact_probs).size),
+            "run_bad_segments": run_bad_segments,
+            "artifact_window_count": len(probs),
+            "artifact_window_duration_sec": window_sec,
+            "artifact_scored_until_sec": scored_until,
+            "artifact_unscored_tail_sec": duration_sec - scored_until,
+            "artifact_probs": probs,
             "badsegnet_hysteresis_high": getattr(
                 predictor, "badsegnet_hysteresis_high", None
             ),

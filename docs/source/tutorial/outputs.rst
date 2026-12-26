@@ -178,8 +178,9 @@ Important Sidecar Files
      - MNE annotation file containing bad time spans.
    * - ``deepreject_summary.json``
      - DeepReject input preprocessing, folds, thresholds, channel probabilities,
-       bad-channel decisions, bad intervals, and runtime settings. It is written
-       only when the DeepReject branch runs successfully.
+       bad-channel decisions, bad intervals, and runtime settings. Check
+       :ref:`window scores and coverage <deepreject-window-scores>` to find
+       unscored time. Written only when DeepReject runs successfully.
    * - ``check_imgs/artifact_mask_heatmap.jpg``
      - Whole-recording channel-by-time mask overview. This compact image is
        generated even when ``artifact_images_enabled`` is false.

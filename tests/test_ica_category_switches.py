@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import mne
 import numpy as np
 
 
@@ -30,6 +31,58 @@ class CategoryIndexFilteringTests(unittest.TestCase):
 
 
 class IcaLabelMainCategoryGateTests(unittest.TestCase):
+    def test_two_auto_eog_references_keep_both_mne_candidates_and_signed_scores(self):
+        rng = np.random.default_rng(42)
+        raw = mne.io.RawArray(
+            rng.laplace(size=(3, 4000)) * 1e-12,
+            mne.create_info(["MEG 001", "MEG 002", "MEG 003"], 100, "mag"),
+            verbose=False,
+        )
+        raw.filter(1.0, None, verbose=False)
+        ica = mne.preprocessing.ICA(n_components=3, random_state=42, max_iter=500)
+        ica.fit(raw, verbose=False)
+        # Make the two references identify different ICs, one anticorrelated.
+        sources = ica.get_sources(raw).get_data()
+        refs = mne.io.RawArray(
+            np.vstack([sources[2], -sources[0]]) * 1e-5,
+            mne.create_info(["VEOG", "HEOG"], 100, "eog"),
+            verbose=False,
+        )
+        raw.add_channels([refs], force_update_info=True)
+        eog_config = {"ch_name": None, "measure": "correlation", "threshold": 0.8}
+        indices, scores = ica.find_bads_eog(raw, **eog_config, verbose=False)
+        self.assertEqual(sorted(indices), [0, 2])
+        self.assertEqual(np.shape(scores), (2, 3))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            recording = Path(tmp) / "recording"
+            recording.mkdir()
+            raw.save(recording / "test_raw.fif", verbose=False)
+            ica.save(recording / "test-ica.fif", verbose=False)
+            args = SimpleNamespace(
+                raw_data_path=str(recording / "test_raw.fif"),
+                ica_file=str(recording / "test-ica.fif"),
+                ica_sources_file=None,
+                output_dir=str(Path(tmp) / "output"),
+                overwrite_existing=True,
+                refresh_existing=False,
+                config=json.dumps({
+                    "ic_ecg": False, "ic_eog": True, "ic_outlier": False,
+                    "mne_icalabel": False, "megnet_retrained": False,
+                    "mne_algorithm": True, "rules_algorithm": False,
+                    "find_bads_eog": eog_config,
+                }),
+            )
+            with mock.patch.object(run_ica_label, "parse_arguments", return_value=args):
+                run_ica_label.main()
+
+            result = Path(args.output_dir) / recording.name
+            self.assertEqual((result / "marked_components.txt").read_text(), "0\n2\n")
+            payload = json.loads((result / "ecg_eog_scores.json").read_text())
+            self.assertEqual(payload["marked_components"]["auto_indices"], [0, 2])
+            self.assertEqual(payload["eog_indices"], [0, 2])
+            np.testing.assert_allclose(payload["eog"], [-1.0, 1.0], atol=1e-5)
+
     def test_all_disabled_categories_produce_no_detector_or_output_results(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
