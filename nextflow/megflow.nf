@@ -754,7 +754,75 @@ boolean hasMeaningfulMatchValue(def value) {
     return value.toString().trim().size() > 0
 }
 
+String opmMethod(Map config) {
+    def recipe = asList(moduleConfig(config, 'preproc').preproc)
+    def stage = recipe.find { asMap(it).containsKey('opm_denoise') }
+    return stage ? cfgText(asMap(stage.opm_denoise), ['method'], '') : ''
+}
+
+void validateOpm(Map config, String context) {
+    def other = [moduleConfig(config, 'megqc').preproc, asMap(config.epochs).preproc,
+                 cfgGet(config, ['artifacts', 'deepreject', 'preproc'], [])]
+    if (other.any { recipe ->
+        def steps = recipe instanceof Map && recipe.containsKey('steps') ? recipe.steps : recipe
+        asList(steps).any { asMap(it).containsKey('opm_denoise') }
+    }) {
+        throw new IllegalArgumentException("${context}: opm_denoise belongs only in preproc.steps")
+    }
+    def steps = asList(moduleConfig(config, 'preproc').preproc)
+    def stages = steps.findAll { asMap(it).containsKey('opm_denoise') }
+    if (!stages) return
+    if (stages.size() != 1 || steps[0] != stages[0] || steps.any { asMap(it).containsKey('maxwell_filter') }
+            || !(opmMethod(config) in ['hfc', 'amm'])) {
+        throw new IllegalArgumentException("${context}: put a single opm_denoise (hfc or amm) first, instead of maxwell_filter")
+    }
+    if (parseMegPipelineSteps(cfgText(config, ['steps'], 'meg_all')).megStage >= 3) {
+        throw new IllegalArgumentException("${context}: opm_denoise requires a matched forward model for source analysis. " +
+            "Choose meg_epochs, meg_ica or meg_artifacts.")
+    }
+    if (cfgBool(config, ['artifacts', 'interpolate_bads'], false) ||
+            cfgBool(config, ['epochs', 'interpolate_bads'], false)) {
+        throw new IllegalArgumentException("${context}: opm_denoise requires interpolate_bads=false in artifacts and epochs")
+    }
+}
+
+String preprocCodeHash(Map config, String script) {
+    def base = megflowCodeDir(config)
+    def sources = [script, "${base}/utils.py"]
+    def opm = opmMethod(config)
+    if (opm) {
+        def modules = ['__init__', 'stage', 'geometry', 'bad_channels', 'model', opm]
+        if (opm == 'amm') modules << '_harmonics'
+        sources.addAll(modules.collect { "${base}/tools/opm/${it}.py" })
+    }
+    return filesSha256(sources)
+}
+
+String preprocGuards(Map config, String prefix, boolean stub, def workRoot, String codeHash) {
+    // All recipes publish to the same FIF path. With -resume A -> B -> A,
+    // an old symlink to the FIF would still resolve to B. Only the most
+    // recent successful recipe for this output can own the guard. Use a
+    // stable token so a repeated A can resume after regenerating its FIF.
+    def key = MessageDigest.getInstance('SHA-256').digest(prefix.getBytes('UTF-8')).encodeHex().toString()
+    def identity = JsonOutput.toJson([config, codeHash, stub])
+    def token = MessageDigest.getInstance('SHA-256').digest(identity.getBytes('UTF-8')).encodeHex().toString()
+    def owner = "${workRoot}/.megflow-preproc/${key}"
+    def claim = """mkdir -p "${workRoot}/.megflow-preproc"
+    touch ".owner-${token}"
+    ln -sfn "\$PWD" "${owner}"
+    ln -s "${owner}/.owner-${token}" preproc-owner.guard"""
+    if (!opmMethod(config)) return "touch spatial-model.guard spatial-qc.guard\n${claim}"
+    def model = "${prefix}_opm_model.npz"
+    def qc = "${prefix}_opm_qc.json"
+    def prepare = stub ? "touch \"${model}\" \"${qc}\"" : "test -s \"${model}\" && test -s \"${qc}\""
+    return """${prepare}
+    ln -s "${model}" spatial-model.guard
+    ln -s "${qc}" spatial-qc.guard
+    ${claim}"""
+}
+
 void validateRecordingProfiles(Map effectiveConfig, String context) {
+    validateOpm(effectiveConfig, context)
     validateFixedProcessOutputDirs(effectiveConfig, context)
     validateSourceCovarianceConfig(effectiveConfig, context)
     if (!effectiveConfig.containsKey('recordings')) {
@@ -784,6 +852,7 @@ void validateRecordingProfiles(Map effectiveConfig, String context) {
         recordingOverride.remove('match')
         def recordingEffective = deepMerge(effectiveConfig, recordingOverride)
         recordingEffective.remove('recordings')
+        validateOpm(recordingEffective, "${context}.recordings.${profileName}")
         validateSourceCovarianceConfig(
             recordingEffective,
             "${context}.recordings.${profileName}"
@@ -1543,15 +1612,17 @@ process meg_basic_preproc {
     memory { 6.GB * task.attempt }
 
     input:
-    tuple val(dataset_name), val(dataset_dir), val(output_dir), val(preproc_dir), val(fs_subjects_dir), val(t1_dir), val(effective_config), val(orig_raw_path)
+    tuple val(dataset_name), val(dataset_dir), val(output_dir), val(preproc_dir), val(fs_subjects_dir), val(t1_dir), val(effective_config), val(orig_raw_path), val(code_hash), val(work_root)
 
     output:
     tuple val(dataset_name), val(dataset_dir), val(output_dir), val(preproc_dir), val(fs_subjects_dir), val(t1_dir), val(effective_config), val(orig_raw_path), val("${preproc_dir}/${raw_subject_basename}/${raw_subject_basename}_preproc-raw.fif"), emit: preproc_subjects
     path "preproc-output.guard", emit: preproc_cache_guard
+    path "spatial-model.guard", emit: spatial_model_guard
+    path "spatial-qc.guard", emit: spatial_qc_guard
+    path "preproc-owner.guard", emit: preproc_owner_guard
 
     script:
     script_name = "${megflowCodeDir(effective_config)}/meg_preproc_osl.py"
-    code_hash = filesSha256([script_name, "${megflowCodeDir(effective_config)}/utils.py"])
     raw_input_hash = fileStatFingerprint(orig_raw_path)
     raw_subject_basename = file(orig_raw_path).getBaseName()
     preproc_module_config = normalizeModuleConfig('preproc', asMap(effective_config.preproc))
@@ -1561,6 +1632,7 @@ process meg_basic_preproc {
         ]
     )
     osl_seed = cfgGet(effective_config, ['seeds', 'osl'], 2025)
+    guards = preprocGuards(effective_config, "${preproc_dir}/${raw_subject_basename}/${raw_subject_basename}", false, work_root, code_hash)
     """
     # MEGFLOW_CODE_SHA256=${code_hash}
     # MEGFLOW_RAW_INPUT=${raw_input_hash}
@@ -1570,12 +1642,13 @@ process meg_basic_preproc {
         --seed ${osl_seed} \\
         --config '${preproc_config}'
     ln -s "${preproc_dir}/${raw_subject_basename}/${raw_subject_basename}_preproc-raw.fif" preproc-output.guard
+    ${guards}
     """
 
     stub:
     raw_subject_basename = file(orig_raw_path).getBaseName()
     script_name = "${megflowCodeDir(effective_config)}/meg_preproc_osl.py"
-    code_hash = filesSha256([script_name, "${megflowCodeDir(effective_config)}/utils.py"])
+    guards = preprocGuards(effective_config, "${preproc_dir}/${raw_subject_basename}/${raw_subject_basename}", true, work_root, code_hash)
     raw_input_hash = fileStatFingerprint(orig_raw_path)
     """
     # MEGFLOW_CODE_SHA256=${code_hash}
@@ -1584,6 +1657,7 @@ process meg_basic_preproc {
     mkdir -p "${preproc_dir}/${raw_subject_basename}"
     printf 'stub preproc %s\n' "${orig_raw_path}" > "${preproc_dir}/${raw_subject_basename}/${raw_subject_basename}_preproc-raw.fif"
     ln -s "${preproc_dir}/${raw_subject_basename}/${raw_subject_basename}_preproc-raw.fif" preproc-output.guard
+    ${guards}
     """
 }
 
@@ -2950,11 +3024,22 @@ workflow {
             }
             .filter { it != null }
         native_meg_input_ch = native_raw_without_qc_ch.mix(native_qc_passed_ch)
+            .map { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, orig_raw_path ->
+                // A digest calculated inside script: is too late for -resume.
+                def script = "${megflowCodeDir(effective_config)}/meg_preproc_osl.py"
+                tuple(dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir,
+                      effective_config, orig_raw_path, preprocCodeHash(effective_config, script),
+                      workflow.workDir.toString())
+            }
 
         native_preproc = meg_basic_preproc(native_meg_input_ch)
         native_preproc_with_hash_ch = native_preproc.preproc_subjects
             .map { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, orig_raw_path, preproc_raw_path ->
                 def preprocHash = fileStatFingerprint(preproc_raw_path)
+                if (opmMethod(effective_config)) {
+                    def prefix = preproc_raw_path.toString() - ~/_preproc-raw\.fif$/
+                    preprocHash += '|' + filesSha256(["${prefix}_opm_model.npz", "${prefix}_opm_qc.json"])
+                }
                 tuple(dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, orig_raw_path, preproc_raw_path, preprocHash)
             }
         native_artifacts = detect_artifacts(native_preproc_with_hash_ch)

@@ -672,6 +672,9 @@ def load_bad_chn_seg(raw, fname_bad_chn, fname_bad_seg):
     """
 
     bad_chn_info = Path(fname_bad_chn).open(encoding="utf-8").read().splitlines()
+    if "MEGFlow-OPM-v1:" in (raw.info.get("description") or ""):
+        from tools.opm.model import check_exclusions
+        check_exclusions(raw, bad_chn_info)
     bad_seg_info = mne.read_annotations(fname_bad_seg)
 
     raw.info["bads"] = [i for i in bad_chn_info if i in raw.ch_names]

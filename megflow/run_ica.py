@@ -133,7 +133,7 @@ def prepare_ica_input(
     fit_required=True,
     ica_cache_path=None,
 ):
-    """Validate ICA input from FIF metadata and annotations without signal reads."""
+    """Validate sidecars and metadata; also estimate the signal rank for OPM."""
     fit_required = bool(fit_required)
     component_request = (
         n_components.item() if isinstance(n_components, np.generic) else n_components
@@ -194,7 +194,7 @@ def prepare_ica_input(
         )
 
     try:
-        Path(fname_bad_channels).read_text(encoding="utf-8")
+        listed_bads = Path(fname_bad_channels).read_text(encoding="utf-8").splitlines()
     except Exception as exc:
         _fail_ica_input_validation(
             "invalid_bad_channel_sidecar",
@@ -206,6 +206,19 @@ def prepare_ica_input(
             validation,
             validation_path,
         )
+
+    opm = None
+    if "MEGFlow-OPM-v1:" in (raw.info.get("description") or ""):
+        from tools.opm.model import check_exclusions, load_opm_model
+        try:
+            opm = load_opm_model(fn_data, raw)
+            check_exclusions(raw, listed_bads)
+        except (OSError, ValueError, IndexError, KeyError, TypeError) as exc:
+            _fail_ica_input_validation(
+                "invalid_opm_model", "ICA_OPM_MODEL",
+                f"Check the OPM model, QC and pre-excluded channels. {exc}",
+                validation, validation_path,
+            )
 
     try:
         with warnings.catch_warnings():
@@ -311,6 +324,18 @@ def prepare_ica_input(
             validation,
             validation_path,
         )
+
+    if opm is not None:
+        from tools.opm.model import ica_rank
+        rank, upper = ica_rank(raw, picks, opm)
+        validation.update(opm_rank=rank, opm_spatial_limit=upper, opm_id=opm["qc"]["id"])
+        if rank < 2 or (isinstance(component_request, Integral) and component_request > rank):
+            _fail_ica_input_validation(
+                "opm_rank_exceeded", "ICA_OPM_RANK",
+                f"OPM effective rank {rank} (spatial limit {upper}); review bad channels, "
+                "reduce ica.num_components or use a variance threshold such as 0.9999.",
+                validation, validation_path,
+            )
 
     if isinstance(component_request, Integral):
         available = min(eligible_channel_count, usable_samples)

@@ -960,7 +960,20 @@ def main(args):
     manual = [key for key, path in files.items()
               if path.is_file() and file_digest(path) != generated.get(key)]
     qc.metadata.update(generated_sha256=generated, preserved_manual=manual)
-    if not getattr(args, "refresh_existing", False) and all(p.is_file() for p in files.values()):
+    reuse = not getattr(args, "refresh_existing", False) and all(p.is_file() for p in files.values())
+    raw = mne.io.read_raw(args.input, preload=not reuse)
+    opm = None
+    if "MEGFlow-OPM-v1:" in (raw.info.get("description") or ""):
+        from tools.opm.model import check_exclusions, load_opm_model
+        opm = load_opm_model(args.input, raw)
+        if reuse or "bad_channels" in manual:
+            check_exclusions(raw, read_bad_channels_file(output_bad_channels_file))
+    if opm is not None:
+        if config.get("interpolate_bads"):
+            raise ValueError("OPM projection requires retaining bad channels. "
+                             "Set artifacts.interpolate_bads=false.")
+        qc.metadata["opm"] = {key: opm["qc"][key] for key in ("id", "method", "rank", "bad_channels")}
+    if reuse:
         logger.info(f"The file {output_bad_segments_file}/{output_bad_channels_file} already exists, and the data will not be overwritten.")
         ensure_artifact_mask_heatmap(
             input_file=args.input,
@@ -970,7 +983,6 @@ def main(args):
             force=True,
         )
     else:
-        raw = mne.io.read_raw(args.input, preload=True)
         artifact_vendor = infer_artifact_vendor(raw, config.get('meg_vendor', 'auto'))
         if artifact_vendor:
             logger.info("Resolved MEG artifact vendor for plots: %s", artifact_vendor)
@@ -978,7 +990,13 @@ def main(args):
             logger.warning("Could not infer MEG artifact vendor; using generic MNE scaling for plots.")
 
         bad_channel_sources = {}
-        _record_bad_channel_sources(bad_channel_sources, raw.info.get("bads", []), "Pre-existing raw.info['bads']")
+        if opm is not None:
+            pre = opm["qc"]["bad_channels"]
+            for key, source in (("existing", "Input FIF"), ("known", "OPM known"),
+                                ("flat", "OPM flat"), ("gesd", "OPM G-ESD")):
+                _record_bad_channel_sources(bad_channel_sources, pre[key], source)
+        else:
+            _record_bad_channel_sources(bad_channel_sources, raw.info.get("bads", []), "Pre-existing raw.info['bads']")
 
         # Detect bad channels
         bad_channels, bad_channel_sources = find_bad_channels(
@@ -999,6 +1017,9 @@ def main(args):
         raw = find_bad_segments(raw, config.get('find_bad_segments', {}), qc=qc)
 
         deep_config = config.get("deepreject") or {}
+        if opm is not None and opm["qc"]["bad_channels"]["excluded"]:
+            deep_config = dict(deep_config, pick_meg_only=True, pick_exclude_marked_bads=True)
+            config = dict(config, deepreject=deep_config)
         if deep_config.get("enabled", False):
             deep_policy = deep_config.get("on_error", "warn")
             qc._strict(deep_policy)

@@ -366,14 +366,36 @@ def run_meg_preprocessing(file_path, preproc_dir, config, random_seed):
         raise FileNotFoundError(f"File {file_path} not found.")
 
     osl_config = _osl_preprocessing_config(config)
-    preprocessing.run_proc_batch(
+    recipe = osl_config.get("preproc", []) if isinstance(osl_config, dict) else []
+    opm = any(isinstance(step, dict) and "opm_denoise" in step for step in recipe or [])
+    extra = {}
+    if opm:
+        from tools.opm.stage import check_recipe, make_stage
+        check_recipe(recipe)
+        result = {}
+        extra["extra_funcs"] = [make_stage(result)]
+        extra["subjects"] = [file_path.stem]
+    flags = preprocessing.run_proc_batch(
         config=osl_config,
         files=[str(file_path)],
         outdir=preproc_dir,
         overwrite=True,
         dask_client=False,
         random_seed=random_seed,
+        **extra,
     )
+    if opm:
+        if not flags or not all(flags) or "model" not in result:
+            raise RuntimeError("OPM preprocessing failed: " + result.get(
+                "error", f"check the OSL error log in {preproc_dir}/logs"))
+        from tools.opm.model import publish_model
+        output = Path(preproc_dir) / file_path.stem / f"{file_path.stem}_preproc-raw.fif"
+        # OSL write_dataset strips these tokens from the FIF name only.
+        # Keep the full input stem used by Nextflow, including for *_raw.fif.
+        osl_stem = file_path.stem.replace("_preproc-raw", "").replace("_raw", "")
+        if osl_stem != file_path.stem:
+            output.with_name(f"{osl_stem}_preproc-raw.fif").replace(output)
+        publish_model(output, result)
 
     # Attach digitization sidecars when available.
     try:

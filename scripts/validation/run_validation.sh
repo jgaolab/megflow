@@ -200,6 +200,11 @@ print(f"OSL-ephys source: {actual}")
         test_megqc_scores \
         test_mne_config_contract \
         test_normmegqc_preprocessing \
+        test_opm_geometry \
+        test_opm_stage \
+        test_opm_hfc \
+        test_opm_amm \
+        test_opm_pipeline \
         test_rank_covariance \
         test_run_ica_label_megnet \
         test_source_routing \
@@ -221,6 +226,9 @@ import sphinx_design
 run_all() {
     run_routing
     run_scientific
+    run_timed_unittest_gate "MEG and OPM Nextflow integration and resume" \
+        test_core_resume \
+        test_opm_resume
     if documentation_dependencies_available; then
         printf '\n== Documentation validation ==\n'
         "${PYTHON_BIN}" -m sphinx -W --keep-going -b html "${ROOT_DIR}/docs/source" "${ROOT_DIR}/docs/build/html"

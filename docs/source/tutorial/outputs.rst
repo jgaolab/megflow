@@ -182,6 +182,11 @@ Important Sidecar Files
      - Meaning
    * - ``*_preproc-raw.fif``
      - Continuous output from OSL preprocessing.
+   * - ``*_opm_qc.json``
+     - OPM only: method, effective pre-filter band, screening, spatial rank
+       and, for AMM, geometry and time windows. See :ref:`outputs-opm`.
+   * - ``*_opm_model.npz``
+     - OPM only: fitted spatial model, indices and ordered good channel names.
    * - ``*.summary.json``
      - NormMEG-QC NMDQ score, score metadata, family scores, and processing-gate
        status.
@@ -253,6 +258,40 @@ The exact set of outputs depends on the effective ``steps`` value in
 ``params.megflow``. For example,
 ``meg_artifacts`` does not produce ICA, epoch, covariance, forward, or source
 outputs, while ``report`` only rebuilds the static report from existing files.
+
+.. _outputs-opm:
+
+Reviewing OPM denoising
+-----------------------
+
+With :ref:`configuration-opm-denoise`, keep the preprocessed FIF, OPM QC JSON
+and model NPZ together. The FIF contains the already projected signal.
+**Do not apply the matrix a second time.** The recording ID, geometry,
+channel order and model checksum are checked on load.
+
+* Start with ``bad_channels`` in the QC JSON. ``existing``, ``known``,
+  ``flat`` and ``gesd`` give the sources; ``excluded`` lists sensors left out
+  of the fit. Check group status: ``too_small`` and ``zero_variance`` are not
+  negative test results. The later ``*_bad_channels.txt`` can include more
+  exclusions. To restore a pre-excluded sensor, correct the input or
+  screening settings and rerun the spatial fit. An incompatible manual list
+  raises an error rather than silently reinstating an unprojected sensor.
+* ``effective_band_hz`` and ``sfreq`` describe the spatial-step input, not
+  the final filter settings. ``output_sfreq`` and ``output_samples`` describe
+  the saved FIF. AMM window bounds are zero-based, start-inclusive and
+  stop-exclusive **before** subsequent resampling. ``removed`` counts removed
+  temporal directions. ``short``, ``negligible_residual`` and ``spatial_only``
+  indicate spatial projection without temporal removal.
+* ``rank`` describes the spatial matrix, not the final number of ICA
+  components. In the NPZ, rows and columns of ``Pin`` follow ``good_ch_names``
+  and ``good_indices`` (zero-based). For AMM, ``axis`` is 0/1/2 for X/Y/Z;
+  ``R`` rotates coordinates into the Y-major fit frame. The fitted center
+  and radii are in metres. ``Pout`` is the external projection. Windowed
+  temporal removal is not part of either static matrix.
+
+Use ``-resume`` to rebuild missing OPM sidecars. Editing the final manual
+bad-channel list invalidates the ICA fit, not the earlier spatial model.
+Use separate output directories for methods you want to compare.
 
 Artifact Image Policy
 ---------------------

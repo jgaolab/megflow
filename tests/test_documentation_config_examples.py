@@ -75,6 +75,9 @@ EXPECTED_BLOCK_KEYS = {
     block_key("examples_single_dataset.rst", "example-raw-covariance", "groovy", 1),
     block_key("examples_single_dataset.rst", "example-raw-covariance", "groovy", 2),
     block_key("examples_single_dataset.rst", "example-maxwell-tsss", "groovy"),
+    block_key("examples_single_dataset.rst", "example-opm-denoise", "bash"),
+    block_key("examples_single_dataset.rst", "example-opm-denoise", "groovy", 1),
+    block_key("examples_single_dataset.rst", "example-opm-denoise", "groovy", 2),
     block_key("examples_profiles.rst", "example-deepreject", "groovy"),
     block_key("examples_profiles.rst", "example-recording-overrides", "groovy"),
     block_key("examples_profiles.rst", "example-docker-corpus", "text"),
@@ -128,6 +131,8 @@ GROOVY_RUNTIME_PROFILES = {
     block_key("examples_single_dataset.rst", "example-maxwell-tsss", "groovy"): (
         "MEGIN_SITE_A",
     ),
+    block_key("examples_single_dataset.rst", "example-opm-denoise", "groovy", 1): ("OPM",),
+    block_key("examples_single_dataset.rst", "example-opm-denoise", "groovy", 2): ("OPM",),
     block_key("examples_profiles.rst", "example-deepreject", "groovy"): (
         "MEG_MASC_word",
     ),
@@ -158,6 +163,7 @@ EXPECTED_LINKED_CONFIGS = {
     "nextflow/nextflow_maxwell_tsss_example.config",
     "nextflow/nextflow_multi_dataset_demo.config",
     "nextflow/nextflow_opm_cog_task_overrides_example.config",
+    "nextflow/nextflow_opm_denoise_example.config",
     "nextflow/quickstart.config",
 }
 

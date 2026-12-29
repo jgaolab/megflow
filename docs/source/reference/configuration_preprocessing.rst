@@ -271,6 +271,9 @@ separated string. OSL-supported operations such as Maxwell/tSSS can be inserted
 in the same ordered list when the required calibration and cross-talk inputs
 are available.
 
+For point-sensor OPM recordings, use :ref:`configuration-opm-denoise` in
+the first position **instead of** Maxwell/tSSS.
+
 .. _configuration-osl-passthrough:
 
 OSL-Ephys Recipe Passthrough
@@ -406,6 +409,98 @@ For task data, MEGFlow finds stimulation-channel events before optional
 ``epochs.preproc`` resampling and remaps samples through MNE. Nevertheless,
 continuous resampling choices should be validated against trigger precision for
 the dataset.
+
+.. _configuration-opm-denoise:
+
+OPM: HFC or AMM
+----------------
+
+**Off by default.** Only an explicit ``opm_denoise`` as the **first** item in
+``preproc.steps`` enables OPM denoising. Do not combine it with
+``maxwell_filter``, a second spatial step or an overlapping SSP. The file
+name, vendor, channel count and ``megqc`` settings never enable it. Choose
+one method per recording. See :ref:`example-opm-denoise` for complete lists.
+
+Use an unprojected FIF with MNE magnetometers, point-sensor positions in
+metres and unit sensitive directions in ``loc[9:12]``, in a single device or
+head frame. MEGFlow does not infer geometry from channel labels. By default
+it selects non-reference magnetometers, not EEG, triggers or gradiometers.
+For a mixed array, set ``picks`` to an explicit list of OPM channel names.
+The spatial model uses their original recording order.
+
+**What happens inside the step?**
+
+1. Apply a zero-phase FIR high-pass at 0.1 Hz to the selected sensors.
+2. Merge existing bads and ``bad_channels.known``, identify flat channels,
+   then run a two-sided generalized ESD test on log channel standard
+   deviations. This protects the spatial fit from contaminated sensors.
+3. Low-pass at 100 Hz, then apply HFC or AMM on the remaining good sensors
+   only. No fixed notch or resampling is inserted.
+4. Continue through the rest of ``preproc.steps``, then the usual bad-channel
+   and bad-segment detectors. The first exclusions are **retained**; the
+   later detectors can add exclusions, not restore unprojected channels.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 33 67
+
+   * - Option (inside ``opm_denoise``)
+     - Default and interpretation
+   * - ``method``
+     - Required: ``"hfc"`` or ``"amm"``. Options from the other method are errors.
+   * - ``pre_filter``
+     - ``[l_freq: 0.1, h_freq: 100.0]`` in Hz. Set ``h_freq: null`` for
+       high-pass only. A supplied cutoff must be below Nyquist. There is
+       no recovery of frequencies lost before import. A recording shorter
+       than the required FIR kernel fails with the required sample count.
+   * - ``bad_channels.known``
+     - ``[]``. Names of selected sensors to exclude **before** fitting.
+   * - ``bad_channels.flat_threshold_ft``
+     - ``0.0`` fT (zero standard deviation only). Positive thresholds are
+       optional and refer to high-passed data before the low-pass.
+   * - ``bad_channels.significance_level``
+     - ``0.05``. G-ESD examines at most the integer part of 10% of each
+       eligible group. Fewer than 10 channels or identical log deviations
+       skip this test, not the known/flat check. See :ref:`outputs-opm`.
+   * - ``bad_channels.group_by``
+     - ``"all"``. For ``"axis"``, specify ``axis_count`` (2 or 3) for
+       interleaved co-located orthogonal axes, or ``axis_groups`` as two or
+       three lists of names covering all selected sensors exactly once.
+       Grouping precedes exclusion; use explicit names for other layouts.
+   * - HFC: ``order``
+     - ``1``: homogeneous field. ``2`` adds first-order gradients.
+       Requires more than ``order * (order + 2)`` good channels.
+   * - AMM: ``li``, ``le``
+     - Internal order ``9``, external order ``2``. Requires more than
+       ``li * (li + 2) + le * (le + 2)`` good channels (107 at these orders),
+       valid prolate geometry and full-rank bases. Reduce orders explicitly
+       for smaller arrays. There is no automatic switch to HFC.
+   * - AMM: ``window``, ``corr_lim``
+     - ``10.0`` seconds and ``0.98``. Remove temporal directions whose
+       canonical correlation exceeds the limit. ``1.0`` disables temporal
+       removal. Windows stop at acquisition breaks. A short tail still
+       receives the spatial projection; unreliable temporal fits are logged.
+
+HFC uses the `MNE point-sensor HFC projector
+<https://mne.tools/1.8/generated/mne.preprocessing.compute_proj_hfc.html>`__.
+AMM follows `Tierney et al. (2024) <https://doi.org/10.1002/hbm.26596>`__.
+The harmonic functions are adapted from `OSL-Dynamics
+<https://github.com/OHBA-analysis/osl-dynamics/blob/a172c67be4f78cba39b29acf0ec9885b93859125/osl_dynamics/meeg/amm.py>`__.
+In contrast to choosing the largest observed sensor span, MEGFlow fits X, Y
+and Z candidates as in `SPM's spm_opm_amm
+<https://github.com/spm/spm/blob/65aff39407a0bab573afef801550b3d70da244fd/spm_opm_amm.m>`__.
+It rotates **both** positions and directions to a Y-major working frame,
+refits and shrinks the spheroid. The original FIF geometry is unchanged.
+No MATLAB or OSL-Dynamics installation is needed to run the pipeline.
+
+.. important::
+
+   Choose ``meg_artifacts``, ``meg_ica`` or ``meg_epochs``. An integer
+   ``ica.num_components`` cannot exceed the effective rank of the retained
+   projected data. Leave ``interpolate_bads = false`` in artifacts and epochs.
+   ``meg_all`` and ``all`` are blocked: the forward model and noise data would
+   also need the same spatial transform on the original good-channel basis.
+   The AMM external SSPs alone do not represent the internal projection.
 
 Digitization
 ------------

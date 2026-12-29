@@ -1,0 +1,21 @@
+The mathematical kernels in _harmonics.py are adapted from
+https://github.com/OHBA-analysis/osl-dynamics/blob/a172c67be4f78cba39b29acf0ec9885b93859125/osl_dynamics/meeg/amm.py
+SHA-256: 6444998df495c17713043d593b07ddc89e86e9a6015644258cbe7c68b53443b7
+Original project: OSL-Dynamics, translated from SPM by its authors.
+Changes for MEGFlow: retain only the harmonic functions, use externally
+rotated Y-major coordinates, avoid singular arithmetic, reject invalid
+bases and use sample standard deviations. See the repository LICENSE.
+
+Copyright 2020-2025 University of Oxford, Oxford, UK.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

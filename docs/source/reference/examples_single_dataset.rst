@@ -526,6 +526,85 @@ requested reference:
      }
    }
 
+.. _example-opm-denoise:
+
+OPM: choose HFC or AMM
+-----------------------
+
+For a local first run, open the
+`OPM example configuration
+<https://github.com/jgaolab/megflow/blob/main/nextflow/nextflow_opm_denoise_example.config>`__,
+edit ``dataset_dir`` and ``output_dir``, and run from the repository root:
+
+.. code-block:: bash
+
+   nextflow -C nextflow/nextflow_opm_denoise_example.config run nextflow/megflow.nf -profile local,strict -resume
+
+The example stops at ``meg_artifacts``. It disables NormMEG-QC, DeepReject
+and MNE-ICALabel in this profile only; assess model suitability for your
+array separately. Check :ref:`outputs-opm` before extending to ICA or epochs.
+
+**HFC, keeping 0.1 Hz.** Inside the OPM dataset profile, use the complete
+list below. The first step already high-passes at 0.1 Hz, checks channels
+and low-passes at 100 Hz. The next filter only narrows the upper cutoff.
+
+.. code-block:: groovy
+
+   params {
+     megflow {
+       datasets {
+         OPM {
+           steps = "meg_ica"
+           preproc {
+               steps = [
+                   [opm_denoise: [method: "hfc", order: 2]],
+                   // For AMM, replace the line above with:
+                   // [opm_denoise: [method: "amm", li: 9, le: 2, window: 10.0, corr_lim: 0.98]],
+                   [filter: [l_freq: null, h_freq: 80.0]],
+                   [resample: [sfreq: 250]]
+               ]
+           }
+         }
+       }
+     }
+   }
+
+**AMM, returning to 1–100 Hz after denoising.** This example groups a
+dual-axis array by sensor axis before screening. Use ``axis_count: 2``
+only for consistently interleaved pairs. Omit ``bad_channels`` for a
+single group. The later 1 Hz high-pass removes the 0.1–1 Hz band.
+
+.. code-block:: groovy
+
+   params {
+     megflow {
+       datasets {
+         OPM {
+           steps = "meg_ica"
+           preproc {
+               steps = [
+                   [opm_denoise: [method: "amm",
+                       bad_channels: [group_by: "axis", axis_count: 2]]],
+                   [filter: [l_freq: 1.0, h_freq: null]],
+                   [resample: [sfreq: 250]]
+               ]
+           }
+         }
+       }
+     }
+   }
+
+To use only the preliminary high-pass before denoising, add
+``pre_filter: [l_freq: 0.1, h_freq: null]`` alongside ``method``. In that case
+set the later ``h_freq`` explicitly if you need a low-pass. Review
+``epochs.preproc`` too if retaining slow activity. When comparing methods
+use different output directories and the same pre-screening configuration.
+
+The same list works in ``params.megflow.defaults.preproc``, a dataset's
+``preproc`` or a matching ``recordings`` profile. Each list replaces the
+inherited one. In a mixed MEG corpus, set it only for OPM recordings.
+See :ref:`configuration-opm-denoise` for geometry, rank and source limits.
+
 .. _example-maxwell-tsss:
 
 MEGIN/Elekta Maxwell and tSSS
