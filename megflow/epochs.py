@@ -20,6 +20,7 @@ from autoreject import AutoReject
 from autoreject import get_rejection_threshold
 from epochs_preproc import get_analysis_preproc_steps, prepare_analysis_raw
 from utils import load_bad_chn_seg, set_random_seed
+from tools.opm.analysis import detach_applied_opm
 import matplotlib.pyplot as plt
 mne.viz.set_browser_backend('matplotlib')
 set_random_seed(2025)
@@ -547,6 +548,7 @@ def prepare_epoching_raw_and_events(
         config_name=preproc_config_name,
     )
     events = remapped_events if events_are_authoritative else None
+    detach_applied_opm(raw)
 
     if task_type == 'resting':
         fixed_length_event_kwargs = _get_fixed_length_event_kwargs(config)

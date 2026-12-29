@@ -4,7 +4,8 @@ Rank, Covariance, and Source Imaging
 MEGFlow resolves one default rank from the final experimental recording and
 uses it consistently for optional noise covariance, conditional LCMV data
 covariance, and source reconstruction. This page describes that contract and
-the advanced function-level overrides that remain available.
+the advanced function-level overrides that remain available. For a fitted
+HFC/AMM model, the :ref:`OPM contract <opm-rank>` below takes precedence.
 
 Processing Contract
 -------------------
@@ -20,7 +21,7 @@ The source branch uses the following order:
        -> write resolved-rank.json and covariance-metadata.json
        -> compute, synthesize, or omit noise covariance according to its mode
        -> compute lcmv-data-cov.fif only when LCMV is requested
-       -> build the forward model from the same target Info
+       -> match the forward model to the same target sensors
        -> validate covariance, forward, rank, and source channel contracts
        -> run minimum norm and/or LCMV
 
@@ -32,6 +33,46 @@ workflow writes a separate analysis-ready Raw after applying ``epochs.preproc``
 when configured. Covariance, forward modeling, and source reconstruction all
 consume that same file; the epoch process and event extraction are not run just
 to obtain its ``Info``.
+
+.. _opm-rank:
+
+OPM spatial model and whitening rank
+------------------------------------
+
+Only records processed with :ref:`configuration-opm-denoise` use this rule.
+Let ``P`` be the saved ``Pin``, ``L`` the physical lead field on all
+``good_ch_names`` from the spatial fit, and ``S`` the ordered selection of
+channels retained for the inverse. The saved lead field is **S P L**.
+For example, if two sensors are excluded after a 304-channel fit, multiply
+the 302 selected **rows** of the 304 × 304 operator by all 304 rows of the
+physical lead field. Deleting two columns of ``P`` would lose contributions
+already mixed into the other channels. The original coil geometry is used;
+the AMM fitting rotation is not a new device-to-head transform.
+
+Noise epochs come from the same analysis-ready recording. LCMV uses its
+own data window. These samples have **already been projected**: MEGFlow
+does not apply ``Pin`` again. It removes the already active OPM SSP metadata
+on the analysis instance before epoching. When post-QC excludes a fitted
+sensor, it does the same on the ICA fitting instance. This prevents MNE
+from recomputing a different projector on the remaining sensors. The
+original preprocessing FIF is not modified. This is a fixed spatial correction only: windowed
+AMM temporal removal and ICA cleaning remain in the samples, not in ``P``.
+
+For ``rank_policy = "auto"``, the shared rank is bounded by:
+
+* the numerical row rank of ``S P``;
+* the estimated effective rank of the empirical noise window;
+* the estimated effective rank of the LCMV data window, or the empirical
+  target rank for minimum-norm-only runs.
+
+Window estimates use the square roots of empirical covariance singular
+values before regularization. A gated spectral shoulder selects a lower
+dimension when there is a clear drop (ratio 3); otherwise the numerical
+rank is used. The relative precision floor is 1e-6. This is an effective
+rank estimate, not a fixed component count. Inspect the covariance spectra.
+An explicit ``[mag: N]`` or ``[meg: N]`` must be positive and within the
+shared limit. Do not set ``"full"``, ``"info"`` or conflicting function-level
+rank overrides for OPM. See :ref:`opm-source` for configuration.
 
 Default Rank Policy
 -------------------

@@ -205,6 +205,7 @@ print(f"OSL-ephys source: {actual}")
         test_opm_hfc \
         test_opm_amm \
         test_opm_pipeline \
+        test_opm_source \
         test_rank_covariance \
         test_run_ica_label_megnet \
         test_source_routing \

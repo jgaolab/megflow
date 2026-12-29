@@ -603,7 +603,8 @@ use different output directories and the same pre-screening configuration.
 The same list works in ``params.megflow.defaults.preproc``, a dataset's
 ``preproc`` or a matching ``recordings`` profile. Each list replaces the
 inherited one. In a mixed MEG corpus, set it only for OPM recordings.
-See :ref:`configuration-opm-denoise` for geometry, rank and source limits.
+See :ref:`configuration-opm-denoise` for geometry and :ref:`opm-source`
+for a source-imaging example with dSPM and LCMV.
 
 .. _example-maxwell-tsss:
 

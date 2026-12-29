@@ -14,6 +14,8 @@ import yaml
 
 from epochs import _get_epoch_kwargs, prepare_epoching_raw_and_events
 from epochs_preproc import prepare_analysis_raw
+from tools.opm.model import marker
+from tools.opm.source import analysis_model, check_rank, file_digest, resolve_opm_rank
 from utils import (
     MegflowConfigurationError,
     RANK_NOT_SET,
@@ -162,12 +164,13 @@ def _save_json_atomic(payload, destination, label):
         raise RuntimeError(f"{label} output was not written correctly: {destination}")
 
 
-def _save_resolved_rank_atomic(resolved_rank, channels, source_data_mode, destination):
+def _save_resolved_rank_atomic(resolved_rank, channels, source_data_mode, destination, opm=None):
     _save_json_atomic(
         {
             "rank": resolved_rank,
             "channels": list(channels),
             "source_data_mode": source_data_mode,
+            **({"opm": opm} if opm else {}),
         },
         destination,
         "Resolved-rank",
@@ -248,6 +251,7 @@ def compute_covariances(
     covariance_config,
     source_config,
     visualize=True,
+    opm_preproc_file=None,
 ):
     """Compute target rank, conditional noise covariance, and LCMV data covariance."""
     output_dir = Path(output_dir)
@@ -273,6 +277,8 @@ def compute_covariances(
             f"{sorted(NOISE_COVARIANCE_MODES)}; got {noise_covariance_mode!r}."
         )
     data_type = source_config.get("data_type", "meg")
+    if opm_preproc_file and noise_covariance_mode != "epochs":
+        raise CovarianceConfigurationError("OPM requires noise_covariance_mode='epochs'.")
     needs_lcmv = _source_uses_lcmv(source_config)
     if noise_covariance_mode == "none":
         methods = normalize_source_methods(source_config.get("source_methods"))
@@ -284,6 +290,8 @@ def compute_covariances(
             )
 
     target = _read_target_source(source_data_file, source_data_mode, source_config)
+    opm = analysis_model(target, opm_preproc_file, noise_covariance_mode)
+    opm_stats = None
     if noise_covariance_mode == "none":
         sensor_types = present_sensor_types(target)
         if len(sensor_types) > 1:
@@ -303,6 +311,13 @@ def compute_covariances(
             covariance_config,
             data_type,
         )
+        if marker(noise) != marker(target):
+            raise CovarianceConfigurationError("OPM noise and source must come from the same recording.")
+        if opm:
+            if not set(target.ch_names).issubset(noise.ch_names):
+                raise CovarianceConfigurationError("OPM noise lacks required target channels.")
+            noise.pick(target.ch_names)
+            analysis_model(noise, opm_preproc_file, noise_covariance_mode)
         target, noise, common_channels = _restrict_to_common_channels(target, noise)
     else:
         common_channels = list(target.ch_names)
@@ -310,7 +325,14 @@ def compute_covariances(
     policy = source_config.get(
         "rank_policy", covariance_config.get("rank_policy", "auto")
     )
-    resolved_rank = resolve_rank_policy(target, policy, config_name="rank_policy")
+    if opm:
+        resolved_rank, opm_stats = resolve_opm_rank(
+            opm, target, noise, policy,
+            _noise_covariance_kwargs(noise_covariance_mode, covariance_config, {}),
+            _lcmv_data_covariance_kwargs(source_config, {}) if needs_lcmv else None,
+        )
+    else:
+        resolved_rank = resolve_rank_policy(target, policy, config_name="rank_policy")
     logger.info(
         "Resolved target rank %s from %s using %d common channels.",
         resolved_rank,
@@ -335,12 +357,16 @@ def compute_covariances(
             noise_covariance_mode, covariance_config, resolved_rank
         )
         logger.info("Noise covariance rank argument: %s", noise_kwargs.get("rank"))
+        if opm:
+            check_rank(noise_kwargs, resolved_rank)
         if noise_covariance_mode == "raw":
             noise_covariance = mne.compute_raw_covariance(noise, **noise_kwargs)
         else:
             noise_covariance = mne.compute_covariance(noise, **noise_kwargs)
         noise_path = empirical_noise_path
         _save_covariance_atomic(noise_covariance, noise_path)
+        if opm:
+            opm_stats["noise_sha256"] = file_digest(noise_path)
         if visualize:
             _visualize_covariance(noise_covariance, noise.info, output_dir, "bl_cov")
     elif noise_covariance_mode == "ad_hoc":
@@ -364,11 +390,12 @@ def compute_covariances(
 
     if not needs_lcmv:
         _save_resolved_rank_atomic(
-            resolved_rank, common_channels, source_data_mode, resolved_rank_path
+            resolved_rank, common_channels, source_data_mode, resolved_rank_path, opm_stats
         )
         _save_json_atomic(
             {
                 "channels": common_channels,
+                **({"opm": opm_stats} if opm else {}),
                 "data_covariance_file": None,
                 "noise_covariance_file": noise_path.name if noise_path else None,
                 "noise_covariance_mode": noise_covariance_mode,
@@ -383,20 +410,25 @@ def compute_covariances(
         return noise_path, None, resolved_rank
 
     data_kwargs = _lcmv_data_covariance_kwargs(source_config, resolved_rank)
+    if opm:
+        check_rank(data_kwargs, resolved_rank)
     logger.info("LCMV data covariance rank argument: %s", data_kwargs.get("rank"))
     if source_data_mode == "raw":
         data_covariance = mne.compute_raw_covariance(target, **data_kwargs)
     else:
         data_covariance = mne.compute_covariance(target, **data_kwargs)
     _save_covariance_atomic(data_covariance, data_covariance_path)
+    if opm:
+        opm_stats["data_sha256"] = file_digest(data_covariance_path)
     if visualize:
         _visualize_covariance(data_covariance, target.info, output_dir, "lcmv_data_cov")
     _save_resolved_rank_atomic(
-        resolved_rank, common_channels, source_data_mode, resolved_rank_path
+        resolved_rank, common_channels, source_data_mode, resolved_rank_path, opm_stats
     )
     _save_json_atomic(
         {
             "channels": common_channels,
+            **({"opm": opm_stats} if opm else {}),
             "data_covariance_file": data_covariance_path.name,
             "noise_covariance_file": noise_path.name if noise_path else None,
             "noise_covariance_mode": noise_covariance_mode,
@@ -431,6 +463,7 @@ def parse_arguments():
     )
     parser.add_argument("--events_file", default="", help="BIDS events.tsv file.")
     parser.add_argument("--output_dir", required=True)
+    parser.add_argument("--opm_preproc_file", help="Preprocessing FIF with fitted OPM model.")
     parser.add_argument("--visualize", type=str2bool, nargs="?", const=True, default=True)
     parser.add_argument(
         "--noise_covariance_mode",
@@ -463,6 +496,7 @@ def main():
         covariance_config=covariance_config,
         source_config=source_config,
         visualize=args.visualize,
+        opm_preproc_file=args.opm_preproc_file,
     )
 
 

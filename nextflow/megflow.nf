@@ -776,14 +776,36 @@ void validateOpm(Map config, String context) {
             || !(opmMethod(config) in ['hfc', 'amm'])) {
         throw new IllegalArgumentException("${context}: put a single opm_denoise (hfc or amm) first, instead of maxwell_filter")
     }
-    if (parseMegPipelineSteps(cfgText(config, ['steps'], 'meg_all')).megStage >= 3) {
-        throw new IllegalArgumentException("${context}: opm_denoise requires a matched forward model for source analysis. " +
-            "Choose meg_epochs, meg_ica or meg_artifacts.")
+    if (parseMegPipelineSteps(cfgText(config, ['steps'], 'meg_all')).megStage >= 3 &&
+            noiseCovarianceMode(config) != 'epochs') {
+        throw new IllegalArgumentException("${context}: opm_denoise requires same-recording " +
+            "covariance.noise_covariance_mode='epochs' for source analysis.")
     }
     if (cfgBool(config, ['artifacts', 'interpolate_bads'], false) ||
             cfgBool(config, ['epochs', 'interpolate_bads'], false)) {
         throw new IllegalArgumentException("${context}: opm_denoise requires interpolate_bads=false in artifacts and epochs")
     }
+}
+
+String opmSourceArg(Map config, def dir, def id) {
+    return opmMethod(config) ? "--opm_preproc_file \"${dir}/${id}/${id}_preproc-raw.fif\"" : ''
+}
+
+String sourceInputHash(Map config, String inputHash) {
+    if (!opmMethod(config)) return inputHash
+    // Model and QC already travel with clean_hash. Include the source-only
+    // implementation before scheduling, without invalidating the ICA review.
+    def base = megflowCodeDir(config)
+    // Top-level scripts are already in _implementation_fingerprint.
+    return inputHash + '|' + fileSha256("${base}/tools/opm/source.py")
+}
+
+String forwardProjectionGuard(Map config, String path, boolean stub) {
+    if (!opmMethod(config)) return "touch forward-projection.guard"
+    def manifest = path.replaceFirst(/\.fif$/, '.opm.json')
+    def check = stub ? "touch \"${manifest}\"" : "test -s \"${manifest}\" || exit 2"
+    return """${check}
+    ln -s "${manifest}" forward-projection.guard"""
 }
 
 String preprocCodeHash(Map config, String script) {
@@ -2038,6 +2060,7 @@ process compute_covariance {
     mkdir -p "${preproc_dir}/${covar_output_dir}/${raw_subject_dir_basename}"
     python ${script_name} \\
         ${noise_data_arg} \\
+        ${opmSourceArg(effective_config, preproc_dir, raw_subject_dir_basename)} \\
         --source_data_file "${source_data_file}" \\
         --source_data_mode ${source_data_mode} \\
         ${events_arg} \\
@@ -2196,6 +2219,7 @@ process forward_solution {
     output:
     tuple val(key), val(output_dir), val(preproc_dir), val(fs_subjects_dir), val(effective_config), val("${preproc_dir}/${fwd_output_dir}/${raw_subject_dir_basename}/${fwd_epoch_label}_${fwd_spacing}-fwd.fif"), val(source_data_file), val(source_data_mode), val(source_data_hash), val(source_clean_hash), val(anatomy_hash), val(events_file), val(events_hash), val(covariance_raw_file), val(covariance_raw_hash), val(trans_hash), emit: fwd_subjects
     path "forward-solution-output.guard", emit: forward_solution_cache_guard
+    path "forward-projection.guard", emit: forward_projection_cache_guard
 
     script:
     dataset_name = key[0]
@@ -2216,6 +2240,7 @@ process forward_solution {
     mkdir -p "${preproc_dir}/${fwd_output_dir}/${raw_subject_dir_basename}"
     python ${script_name} \\
         --info_file "${source_data_file}" \\
+        ${opmSourceArg(effective_config, preproc_dir, raw_subject_dir_basename)} \\
         --info_mode "${source_data_mode}" \\
         --epoch_label "${fwd_epoch_label}" \\
         --output_dir "${preproc_dir}/${fwd_output_dir}/${raw_subject_dir_basename}" \\
@@ -2223,6 +2248,7 @@ process forward_solution {
         --mri_subject_dir "${mri_subject_dir}" \\
         --config '${fwd_config}'
     ln -s "${preproc_dir}/${fwd_output_dir}/${raw_subject_dir_basename}/${fwd_epoch_label}_${fwd_spacing}-fwd.fif" forward-solution-output.guard
+    ${forwardProjectionGuard(effective_config, "${preproc_dir}/${fwd_output_dir}/${raw_subject_dir_basename}/${fwd_epoch_label}_${fwd_spacing}-fwd.fif", false)}
     """
 
     stub:
@@ -2241,6 +2267,7 @@ process forward_solution {
     mkdir -p "${preproc_dir}/${fwd_output_dir}/${raw_subject_dir_basename}"
     printf 'stub forward %s %s\n' "${source_data_file}" "${trans_path}" > "${preproc_dir}/${fwd_output_dir}/${raw_subject_dir_basename}/${fwd_epoch_label}_${fwd_spacing}-fwd.fif"
     ln -s "${preproc_dir}/${fwd_output_dir}/${raw_subject_dir_basename}/${fwd_epoch_label}_${fwd_spacing}-fwd.fif" forward-solution-output.guard
+    ${forwardProjectionGuard(effective_config, "${preproc_dir}/${fwd_output_dir}/${raw_subject_dir_basename}/${fwd_epoch_label}_${fwd_spacing}-fwd.fif", true)}
     """
 }
 
@@ -2296,6 +2323,7 @@ process source_imaging {
     mkdir -p "${preproc_dir}/${src_output_dir}/${raw_subject_dir_basename}"
     python ${script_name} \\
         --data_mode ${src_type} \\
+        ${opmSourceArg(effective_config, preproc_dir, raw_subject_dir_basename)} \\
         --data_file "${source_data_file}"  \\
         --fs_subjects_dir "${fs_subjects_dir}" \\
         --output_dir "${preproc_dir}/${src_output_dir}/${raw_subject_dir_basename}" \\
@@ -3046,6 +3074,10 @@ workflow {
         native_artifacts_with_hash = native_artifacts.artifacts
             .map { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, orig_raw_path, preproc_raw_path, preproc_hash, bad_channels, bad_segments ->
                 def artifactHash = "${preproc_hash}|${filesSha256([bad_channels, bad_segments])}"
+                if (opmMethod(effective_config)) {
+                    // Applied-projection handling is shared by ICA and epoching.
+                    artifactHash += '|' + fileSha256("${megflowCodeDir(effective_config)}/tools/opm/analysis.py")
+                }
                 tuple(dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, orig_raw_path, preproc_raw_path, bad_channels, bad_segments, artifactHash)
             }
     }
@@ -3159,7 +3191,7 @@ workflow {
             native_analysis_raw = prepare_source_raw(native_source_raw_inputs_ch)
             native_source_raw_target_ch = native_analysis_raw.analysis_raw_subjects
                 .map { subjectKey, output_dir, preproc_dir, fs_subjects_dir, effective_config, analysis_raw_path, clean_hash, orig_raw_path ->
-                    def sourceHash = fileStatFingerprint(analysis_raw_path)
+                    def sourceHash = sourceInputHash(effective_config, fileStatFingerprint(analysis_raw_path))
                     def noiseMode = noiseCovarianceMode(effective_config)
                     def eventsFile = noiseMode == 'epochs' ? orig_raw_path.toString().replaceAll(/_meg\..*/, '_events.tsv') : ''
                     def eventsHash = noiseMode == 'epochs' ? fileSha256(eventsFile) : 'not-used'
@@ -3174,7 +3206,7 @@ workflow {
             .map { subjectKey, output_dir, preproc_dir, fs_subjects_dir, effective_config, epoch_path, analysis_raw_path, clean_hash, events_hash, epoch_hash, analysis_hash ->
                 def origRawPath = cfgText(effective_config, ['_recording', 'meta', 'path'], '')
                 def eventsFile = origRawPath.replaceAll(/_meg\..*/, '_events.tsv')
-                tuple(subjectKey, output_dir, preproc_dir, fs_subjects_dir, effective_config, epoch_path, 'epochs', epoch_hash, clean_hash, eventsFile, events_hash, analysis_raw_path, analysis_hash)
+                tuple(subjectKey, output_dir, preproc_dir, fs_subjects_dir, effective_config, epoch_path, 'epochs', sourceInputHash(effective_config, epoch_hash), clean_hash, eventsFile, events_hash, analysis_raw_path, analysis_hash)
             }
         native_source_target_ch = native_source_epoch_target_ch.mix(native_source_raw_target_ch)
 

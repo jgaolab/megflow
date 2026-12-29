@@ -289,9 +289,25 @@ channel order and model checksum are checked on load.
   and radii are in metres. ``Pout`` is the external projection. Windowed
   temporal removal is not part of either static matrix.
 
+For :ref:`opm-source`, also check these files:
+
+* ``*-fwd.fif`` already contains the projected forward model. Keep the
+  adjacent ``*-fwd.opm.json`` with it. This records the model identifier,
+  checksums, retained sensor order and spatial rank bound.
+* In ``resolved-rank.json`` and ``covariance-metadata.json``, compare
+  ``opm.spatial_rank``, ``opm.noise_rank`` and ``opm.data_rank`` with
+  ``rank.mag``, the shared rank actually passed to the solvers. A lower
+  value after ICA or channel selection can be expected. See :ref:`opm-rank`.
+* Do not mix forward, covariance or rank files across runs, even if the
+  channel names match. Regenerate older OPM epochs that still contain
+  active spatial projections. If any fitted sensor was rejected after the
+  spatial step, also refit the older ICA before using its cleaned signal.
+
 Use ``-resume`` to rebuild missing OPM sidecars. Editing the final manual
 bad-channel list invalidates the ICA fit, not the earlier spatial model.
-Use separate output directories for methods you want to compare.
+An upgrade that changes core scripts can invalidate earlier stages too.
+If the ICA basis changes, review the preserved manual component selection
+before applying it. Use separate output directories for comparisons.
 
 Artifact Image Policy
 ---------------------

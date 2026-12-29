@@ -7,22 +7,26 @@ import sys
 from utils import handle_yaml_scientific_notation,set_random_seed
 import yaml
 from pathlib import Path
+from tools.opm.analysis import info_marker
+from tools.opm.source import load_source_model
 
 set_random_seed(2025)
 
-def read_measurement_info(info_file, info_mode):
+def read_measurement_info(info_file, info_mode, *, opm_preproc_file=None):
     """Read Info from the exact Raw or Epochs artifact selected for source use."""
     mode = str(info_mode).strip().lower()
     if mode == "raw":
-        return mne.io.read_raw_fif(info_file, preload=False).info.copy()
-    if mode == "epochs":
-        return mne.read_epochs(info_file, preload=False).info.copy()
-    raise ValueError(
-        f"info_mode must be 'raw' or 'epochs'; received {info_mode!r}."
-    )
+        info = mne.io.read_raw_fif(info_file, preload=False).info.copy()
+    elif mode == "epochs":
+        info = mne.read_epochs(info_file, preload=False, proj=not opm_preproc_file).info.copy()
+    else:
+        raise ValueError(f"info_mode must be 'raw' or 'epochs'; received {info_mode!r}.")
+    if info_marker(info) and not opm_preproc_file:
+        raise ValueError("OPM forward requires --opm_preproc_file.")
+    return info
 
 
-def compute_forward_solution(info, trans, src, bem, fwd_file):
+def compute_forward_solution(info, trans, src, bem, fwd_file, *, opm=None):
     """
     Compute the forward solution and save it if not already saved.
 
@@ -44,10 +48,18 @@ def compute_forward_solution(info, trans, src, bem, fwd_file):
     fwd : instance of mne.Forward
         The computed forward solution.
     """
+    if info_marker(info) and opm is None:
+        raise ValueError("Missing OPM spatial model for forward solution.")
+    if opm is not None:
+        info = opm.info
     fwd = mne.make_forward_solution(
         info, trans=trans, src=src, bem=bem, meg=True, eeg=False, mindist=5.0, n_jobs=None
     )
+    if opm is not None:
+        fwd = opm.project(fwd)
     mne.write_forward_solution(fwd_file, fwd, overwrite=True)
+    if opm is not None:
+        opm.record_forward(fwd_file)
 
     return fwd
 
@@ -99,6 +111,7 @@ def parse_arguments():
     parser.add_argument('--output_dir', type=str, required=True, help="Path for output files")
     parser.add_argument('--config', type=str, help="parameters for forward solution (e.g., 'ico4')")
 
+    parser.add_argument("--opm_preproc_file", help="Original OPM preprocessing FIF with fitted model.")
     return parser.parse_args()
 
 
@@ -150,8 +163,9 @@ def main():
     subj_fwd_file = os.path.join(args.output_dir, f"{args.epoch_label}_{spacing}-fwd.fif")
 
     # Compute forward solution from the exact source-analysis input.
-    info = read_measurement_info(args.info_file, args.info_mode)
-    compute_forward_solution(info, trans, src, bem, subj_fwd_file)
+    info = read_measurement_info(args.info_file, args.info_mode, opm_preproc_file=args.opm_preproc_file)
+    opm = load_source_model(info, args.opm_preproc_file)
+    compute_forward_solution(info, trans, src, bem, subj_fwd_file, opm=opm)
 
     try:
         # Call the plot function to plot all slices

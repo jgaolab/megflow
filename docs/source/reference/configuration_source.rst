@@ -6,6 +6,67 @@ Source and Report Configuration
 This page covers rank resolution, covariance, forward and source modeling,
 MNE parameter maps, report settings, and source visualization.
 
+.. _opm-source:
+
+Source imaging after HFC or AMM
+--------------------------------
+
+If the first preprocessing step is :ref:`configuration-opm-denoise`,
+MEGFlow uses the saved spatial model automatically. No extra enable flag is
+needed. First verify sensor positions and the MEG-to-MRI registration.
+Choose ``meg_all`` with an existing source space and BEM, or ``all`` to run
+anatomy too. Keep bad-channel interpolation disabled in artifacts and epochs.
+
+For example, merge the following settings into the
+:ref:`OPM example <example-opm-denoise>`. Replace its existing ``steps``
+and retain the paths and the chosen HFC or AMM preprocessing recipe.
+This assumes event 1 has a usable pre-stimulus baseline and the analysis
+epochs include 0.01–0.4 s. Adapt the **event and time windows** to your task.
+
+.. code-block:: groovy
+
+   params {
+     megflow {
+       datasets {
+         OPM {
+           steps = "meg_all"
+           rank_policy = "auto"
+           covariance {
+             noise_covariance_mode = "epochs"
+             epochs = [event_id: 1, tmin: -0.2, tmax: 0.0, baseline: null,
+                       picks: "mag", preload: true, reject_by_annotation: true]
+           }
+           source {
+             type = "epochs"
+             data_type = "mag"
+             source_methods = ["dSPM", "LCMV"]
+             LCMV {
+               data_covariance {
+                 tmin = 0.01
+                 tmax = 0.4
+               }
+             }
+           }
+         }
+       }
+     }
+   }
+
+* Select **only fitted OPM magnetometers**. The normal ``"meg"`` selection
+  works when it contains only those sensors. For a recording that also
+  contains gradiometers use ``source.data_type = "mag"``. Do not include
+  EEG, gradiometers or unprojected magnetometers in the source inputs.
+* Use ``source_methods = ["dSPM"]`` to omit LCMV and its data covariance.
+  MNE, sLORETA and eLORETA are also available.
+* For **continuous** imaging, change ``source.type`` to ``"raw"``; for LCMV
+  specify a continuous data window, e.g. ``tmin = 0.0``, ``tmax = null``.
+  Keep ``covariance.noise_covariance_mode = "epochs"``. This still requires
+  usable noise epochs from the same recording. A rest recording does not
+  automatically provide a scientifically appropriate baseline.
+* **Not supported for OPM:** independent empty-room noise (``"raw"``),
+  ``"ad_hoc"`` or ``"none"``. These modes remain available for ordinary MEG.
+  See :ref:`opm-rank` for rank selection and :ref:`outputs-opm` for checks.
+
 Rank Policy
 -----------
 
@@ -18,7 +79,7 @@ reconstruction. It is written to ``resolved-rank.json`` and routed to source
 imaging so all default consumers use the same explicit dictionary rather than
 estimating rank again.
 
-Allowed values are ``"auto"`` (empirical target-data rank), ``"info"``,
+Outside :ref:`opm-source`, allowed values are ``"auto"`` (empirical target-data rank), ``"info"``,
 ``"full"``, an MNE rank dictionary such as ``[meg: 60]``, or ``null`` as an
 alias for the default automatic policy. Function-level MNE ``rank`` keys and
 the compatibility field ``source.LCMV.n_rank`` remain supported as explicit

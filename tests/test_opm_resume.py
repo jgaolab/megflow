@@ -77,11 +77,40 @@ class OPMResumeTests(unittest.TestCase):
         print(label, states, flush=True)
         return states
 
-    def test_source_guard(self):
+    def test_source_rejects_unmatched_noise(self):
         self.configure('method:"amm"', "meg_all")
+        self.config.write_text(self.config.read_text().replace(
+            'noise_covariance_mode: "epochs"', 'noise_covariance_mode: "ad_hoc"'))
         _, log = self.runner.run_pipeline(self.config, self.out, expect_success=False)
         self.assertIn("opm_denoise", log)
-        self.assertIn("meg_epochs", log)
+        self.assertIn("noise_covariance_mode", log)
+
+    def test_source_and_resume(self):
+        self.configure('method:"hfc"', "meg_all")
+        self.config.write_text(self.config.read_text().replace(
+            'source_methods: []', 'source_methods: ["dSPM", "LCMV"]'))
+        stages = ("compute_covariance", "forward_solution", "source_imaging")
+        for label, expected in (("first", "COMPLETED"), ("repeat", "CACHED"),
+                                ("model", "COMPLETED"), ("code", "COMPLETED")):
+            if label == "model":
+                next(self.out.rglob("*_opm_model.npz")).write_bytes(b"new stub model")
+            if label == "code":
+                script = self.code / "tools/opm/source.py"
+                script.write_text(script.read_text() + "\n# test fingerprint\n")
+            states = self.pipeline(label, resume=label != "first", stub=True)
+            for stage in stages:
+                self.assertEqual(states[stage], expected, stage)
+            if label == "code":
+                self.assertEqual(states["meg_basic_preproc"], "CACHED")
+                self.assertEqual(states["epochs"], "CACHED")
+        manifest = next(self.out.rglob("*-fwd.opm.json"))
+        manifest.unlink()
+        recovered = self.pipeline("missing_manifest", stub=True)
+        self.assertTrue(manifest.is_file())
+        self.assertEqual(recovered["forward_solution"], "COMPLETED")
+        self.assertEqual(recovered["compute_covariance"], "CACHED")
+        self.assertEqual(recovered["source_imaging"], "COMPLETED")
+        self.assertEqual(recovered["run_ica"], "CACHED")
 
     def test_published_example_on_synthetic_bids(self):
         # Only substitute the two user paths and resolve the relative include.
@@ -99,6 +128,50 @@ class OPMResumeTests(unittest.TestCase):
         qc = json.loads(next(self.out.rglob("*_opm_qc.json")).read_text())
         self.assertEqual((qc["method"], qc["parameters"]["order"]), ("hfc", 2))
         self.assertTrue(list(self.out.rglob("*_bad_channels.txt")))
+
+    def test_real_opm_source_and_resume(self):
+        """Small non-spherical conductor, real MNE solvers, no participant MRI."""
+        from mne.io.constants import FIFF
+        center = np.array([.011, -.013, .022])
+        folder = self.out / "smri" / "opms" / "sub-01" / "bem"
+        folder.mkdir(parents=True)
+        trans = self.root / "subject-trans.fif"
+        mne.write_trans(trans, mne.transforms.Transform("head", "mri"))
+        surface = mne.surface._get_ico_surface(2)
+        surface["rr"] = surface["rr"] * [.078, .069, .070] + center
+        surface["coord_frame"] = FIFF.FIFFV_COORD_MRI
+        for key in ("tri_area", "tri_cent", "tri_nn", "neighbor_tri"):
+            surface.pop(key, None)
+        conductor = mne.bem._surfaces_to_bem(
+            [surface], [FIFF.FIFFV_BEM_SURF_ID_BRAIN], [.3], rescale=False)
+        mne.write_bem_solution(folder / "sub-01_ico4_watershed_bem-sol.fif",
+                               mne.make_bem_solution(conductor))
+        src = mne.setup_volume_source_space(pos=31., sphere=(*center, .052), exclude=4.)
+        mne.write_source_spaces(folder / "sub-01_ico4_bem_white_surface-src.fif", src)
+        for method, kind, label in (("amm", "epochs", "evoked"), ("hfc", "raw", "raw")):
+            options = 'method:"amm", li:3, le:2' if method == "amm" else 'method:"hfc"'
+            self.configure(options, "meg_all")
+            self.config.write_text(self.config.read_text().replace(
+                'coreg: [visualize: false]', f'coreg: [visualize:false, supplied_trans_file:"{trans}"]'
+            ).replace('covariance: [noise_covariance_mode: "epochs", visualize: false]',
+                '''covariance: [noise_covariance_mode:"epochs", visualize:false,task_type:"resting",
+                   resting:[fixed_length_duration:2.0],
+                   epochs:[tmin:0, tmax:1.995, baseline:null, preload:true, picks:"mag"],
+                   covariance:[tmin:0, tmax:0.4, method:"empirical"]]'''
+            ).replace('source: [type: "epochs", visualize: false, source_methods: []',
+                f'source: [type:"{kind}", visualize:false,source_methods:["dSPM","LCMV"],'
+                'LCMV:[data_covariance:[method:"empirical"]]'))
+            states = self.pipeline(method + "-" + kind, False)
+            self.assertEqual(states["source_imaging"], "COMPLETED")
+            for solver in ("dSPM", "LCMV"):
+                stc = next(self.out.rglob(f"event_{label}_{solver}-ico4-vl.stc"))
+                estimate = mne.read_source_estimate(stc)
+                self.assertTrue(np.isfinite(estimate.data).all())
+                self.assertGreater(np.linalg.norm(estimate.data), 0.)
+            meta = json.loads(next(self.out.rglob("resolved-rank.json")).read_text())
+            self.assertEqual(meta["opm"]["method"], method)
+            self.assertLessEqual(meta["rank"]["mag"], meta["opm"]["spatial_rank"])
+            self.assertEqual(self.pipeline(method + "-resume")["source_imaging"], "CACHED")
 
     def test_full_pipeline_and_resume(self):
         for method, options in (("hfc", 'method:"hfc", order:2'),

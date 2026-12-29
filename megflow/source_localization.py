@@ -13,6 +13,7 @@ from mne.beamformer import apply_lcmv, apply_lcmv_raw, make_lcmv
 from mne.minimum_norm import apply_inverse, apply_inverse_raw, make_inverse_operator
 
 from source_visualization import visualize_source_estimate
+from tools.opm.source import check_rank, verify_source_inputs
 from utils import (
     MegflowConfigurationError,
     RANK_NOT_SET,
@@ -456,6 +457,18 @@ def resolve_source_input_files(
     return resolved_covariance, resolved_forward
 
 
+def _validate_opm(inst, preproc_file, mode, forward, rank_file, rank,
+                  noise, data, config, methods, kind):
+    if not verify_source_inputs(inst, preproc_file, mode, forward, rank_file, rank, noise, data):
+        return
+    for method in methods:
+        if method == "LCMV":
+            kwargs, _ = _lcmv_mne_kwargs(config, rank, kind, mode)
+        else:
+            kwargs, _ = _minimum_norm_mne_kwargs(method, config, rank, kind)
+        check_rank(kwargs, rank)
+
+
 def process_subject(
     epoch_file,
     fs_subjects_dir,
@@ -469,6 +482,7 @@ def process_subject(
     data_covariance_file=None,
     resolved_rank_file=None,
     noise_covariance_mode="epochs",
+    opm_preproc_file=None,
 ):
     """Process one epoched recording for source localization."""
     noise_covariance_mode = _normalize_noise_covariance_mode(
@@ -516,6 +530,9 @@ def process_subject(
     )
     data_cov = mne.read_cov(data_covariance_file) if needs_lcmv else None
     fwd = mne.read_forward_solution(resolved_forward_file)
+    _validate_opm(epochs, opm_preproc_file, noise_covariance_mode, resolved_forward_file,
+                  resolved_rank_file, resolved_rank, noise_cov_file, data_covariance_file,
+                  config, methods, "epochs")
     epochs, fwd, noise_cov, data_cov = _align_source_inputs(
         epochs,
         fwd,
@@ -559,6 +576,7 @@ def process_raw(
     data_covariance_file=None,
     resolved_rank_file=None,
     noise_covariance_mode="epochs",
+    opm_preproc_file=None,
 ):
     """Process one continuous recording for source localization."""
     noise_covariance_mode = _normalize_noise_covariance_mode(
@@ -606,6 +624,9 @@ def process_raw(
     )
     data_cov = mne.read_cov(data_covariance_file) if needs_lcmv else None
     fwd = mne.read_forward_solution(resolved_forward_file)
+    _validate_opm(raw, opm_preproc_file, noise_covariance_mode, resolved_forward_file,
+                  resolved_rank_file, resolved_rank, noise_cov_file, data_covariance_file,
+                  config, methods, "raw")
     raw, fwd, noise_cov, data_cov = _align_source_inputs(
         raw,
         fwd,
@@ -702,6 +723,7 @@ def parse_arguments():
     parser.add_argument('--config', type=str, help="Configuration parameters.")
     parser.add_argument('--visualize', type=str2bool, nargs='?', const=True, default=True, help="Whether to visualize the source imaging (default: True)")
 
+    parser.add_argument("--opm_preproc_file", help="Preprocessing FIF with fitted OPM model.")
     return parser.parse_args()
 
 
@@ -729,6 +751,7 @@ def main():
                     forward_file=args.forward_file,
                     data_covariance_file=args.data_covariance_file,
                     resolved_rank_file=args.resolved_rank_file,
+                    opm_preproc_file=args.opm_preproc_file,
                     noise_covariance_mode=args.noise_covariance_mode)
     elif args.data_mode == "epochs":
         process_subject(args.data_file,
@@ -742,6 +765,7 @@ def main():
                         forward_file=args.forward_file,
                         data_covariance_file=args.data_covariance_file,
                         resolved_rank_file=args.resolved_rank_file,
+                        opm_preproc_file=args.opm_preproc_file,
                         noise_covariance_mode=args.noise_covariance_mode)
     else:
         raise ValueError("Unspported data mode: {}".format(args.data_mode))

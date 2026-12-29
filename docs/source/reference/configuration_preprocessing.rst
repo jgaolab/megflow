@@ -495,11 +495,12 @@ No MATLAB or OSL-Dynamics installation is needed to run the pipeline.
 
 .. important::
 
-   Choose ``meg_artifacts``, ``meg_ica`` or ``meg_epochs``. An integer
+   Start with ``meg_artifacts``, ``meg_ica`` or ``meg_epochs``. An integer
    ``ica.num_components`` cannot exceed the effective rank of the retained
    projected data. Leave ``interpolate_bads = false`` in artifacts and epochs.
-   ``meg_all`` and ``all`` are blocked: the forward model and noise data would
-   also need the same spatial transform on the original good-channel basis.
+   For ``meg_all`` or ``all``, use :ref:`opm-source` with same-recording
+   ``epochs`` noise covariance. The fitted spatial matrix is automatically
+   applied to the physical forward model, not to the signal a second time.
    The AMM external SSPs alone do not represent the internal projection.
 
 Digitization

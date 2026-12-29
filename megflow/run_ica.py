@@ -326,7 +326,12 @@ def prepare_ica_input(
         )
 
     if opm is not None:
+        from tools.opm.analysis import detach_applied_opm
         from tools.opm.model import ica_rank
+        # ICA reuses active SSPs on its selected channels. A new exclusion
+        # must only drop a row of the fitted operator, not fit another SSP.
+        if set(opm["good_ch_names"]).intersection(raw.info["bads"]):
+            detach_applied_opm(raw)
         rank, upper = ica_rank(raw, picks, opm)
         validation.update(opm_rank=rank, opm_spatial_limit=upper, opm_id=opm["qc"]["id"])
         if rank < 2 or (isinstance(component_request, Integral) and component_request > rank):
