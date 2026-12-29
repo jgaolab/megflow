@@ -666,6 +666,7 @@ class IcaNumComponentsContractTests(unittest.TestCase):
             args = types.SimpleNamespace(
                 raw_file=str(temp_path / "sub-01_raw.fif"),
                 num_IC=float(value),
+                refit=False, max_iter="auto", fallback_method=None,
                 output_dir=str(temp_path / "output"),
                 fname_bad_channels=str(temp_path / "bad_channels.txt"),
                 fname_bad_segments=str(temp_path / "bad_segments.txt"),
@@ -1125,6 +1126,12 @@ class IcaInputPreflightTests(unittest.TestCase):
                 paths = self._write_ica_inputs(temp_dir)
                 result_dir = temp_dir / "result"
                 fitted_ica = mock.Mock()
+                fitted_ica.method = "fastica"
+                fitted_ica.n_iter_, fitted_ica.max_iter = 5, 1000
+                fitted_ica.n_samples_ = 100
+                fitted_ica.ch_names = ["MEG001", "MEG002"]
+                fitted_ica.get_components.return_value = np.eye(2)
+                fitted_ica.save.side_effect = lambda path, **kwargs: Path(path).touch()
                 fitted_ica.n_components_ = 0
                 fitted_ica.unmixing_matrix_ = np.empty((0, 0))
                 fitted_ica.plot_properties.return_value = []

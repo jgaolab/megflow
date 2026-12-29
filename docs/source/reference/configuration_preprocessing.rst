@@ -482,16 +482,19 @@ methods. Their outputs are de-duplicated and detector provenance is retained.
      - Windowed inter-channel correlation and dropout detector.
    * - ``psd.std_multiplier``
      - ``6``
-     - Flags mean channel PSD above the across-channel mean plus this many
-       standard deviations. Both the statistics and the reported names use
-       the channels in the MNE spectrum, excluding pre-marked bad channels.
+     - Compare mean channel power against the mean plus this many population
+       standard deviations **within the same sensor type**. Names and types
+       come from the same spectrum, excluding pre-marked bad channels.
+       Constant groups and groups too small to exceed the threshold are
+       skipped (the maximum z-score for n channels is sqrt(n - 1)).
    * - ``osl``
      - ``ref_meg: auto``, ``significance_level: 0.05``
      - Runs OSL bad-channel detection separately for magnetometers and
        gradiometers when present.
    * - ``mne.find_bad_channels_lof``
      - 20 neighbors, mag picks, Euclidean metric, threshold 1.5
-     - MNE local-outlier-factor bad-channel detector.
+     - MNE local-outlier-factor bad-channel detector. Both values of
+       ``return_scores`` retain channel names and detector provenance.
 
 ``artifacts.find_bad_segments`` supports OSL ``detect_badsegments`` and MNE
 ``annotate_muscle_zscore``, ``annotate_amplitude``, and ``annotate_break``.
@@ -499,6 +502,27 @@ The Docker default enables OSL with ``segment_len: 1000`` samples. Set
 ``keep_existing_annotations: true`` to merge pre-existing input annotations;
 the explicit Docker default is ``false``, which clears them before running the
 configured bad-segment detectors.
+
+OSL maps each detected sample to the original recording, splitting runs at
+omitted BAD intervals. A single sample lasts one sampling period. In
+``mode: "diff"`` each difference maps to its right-hand sample. MaxFilter
+uses the original full-length axis and ``bad_maxfilter_segment_*`` labels
+so that MNE rejects those samples. Historical labels are not rewritten.
+
+**Detector failures and QC**
+
+Set ``artifacts.on_error`` and ``ic_label.on_error`` independently.
+``"warn"`` (default) continues with the successful detectors; ``"strict"``
+records the error and fails the current task. Either a strict artifacts
+policy or a strict ``artifacts.deepreject.on_error`` stops on DeepReject
+failure. The Nextflow error strategy still determines whether other
+recordings continue. Input and output errors are not detector results.
+
+The static report and recording-level ``artifact_qc.json`` and
+``ica_label_qc.json`` distinguish ``detected``, ``clean`` (ran, no hits),
+``skipped``, and ``failed``. A mix of successes and errors is
+``partial_failure``. Check ``aborted`` and the individual error messages.
+If the run stopped before reporting, inspect the JSON directly.
 
 .. list-table::
    :header-rows: 1
@@ -553,6 +577,28 @@ when a fixed component count is required. ``ica.compute_explained_variance``
 defaults to false because per-component figure computation is expensive. ICA
 uses FastICA, the configured ``seeds.ica``, excludes bad channels, and fits
 with ``reject_by_annotation=True``.
+
+``ica.max_iter`` accepts ``"auto"`` (default) or a positive integer.
+A convergence warning or an exhausted iteration budget prevents publication
+and downstream use of the fit. ``ica_fit.json`` records each solver, its
+iteration count and convergence evidence. ``ica.fallback_method = null``
+disables retries by default. Set it to ``"picard"`` or ``"infomax"`` to
+retry non-convergence on the same samples. A different solver can change
+component order; always review preserved manual exclusions when prompted.
+
+Nextflow passes the same bad-channel and bad-segment files to fitting,
+labeling and cleaning. MNE reference detection uses BAD rejection by
+default. When samples are omitted, both MEGNet backends recompute sources
+from the remaining samples in order (gaps are concatenated in memory).
+This can shorten the recording below a model's minimum input length.
+The original recording and full-length ICA source file are unchanged.
+
+On ``-resume``, an invalidated task refreshes its auto-generated results.
+Manual or untracked legacy artifact files are preserved; use a fresh
+output directory to regenerate all lists from scratch. A changed ICA
+basis blocks application of a preserved non-empty manual selection until
+you review and save it in the interactive ICA report. Legacy ICA files
+without fit metadata have no retrospective convergence guarantee.
 
 The ``ic_label`` block has two control layers. Method switches select which
 detectors may run. The ``ic_ecg``, ``ic_eog``, and ``ic_outlier`` category
@@ -696,7 +742,7 @@ training passband of 1-100 Hz is not enforced as a runtime restriction.
 
 If retrained-model preprocessing, model loading, or inference fails, its
 method entry records ``status: failed`` plus the exception type and message.
-Other enabled detectors continue and ``run_ic_label`` still writes their
+Under the default warn policy, other enabled detectors continue and ``run_ic_label`` still writes their
 results. A shared raw/ICA read failure or final-output write failure remains a
 task-level error.
 

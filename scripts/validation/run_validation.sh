@@ -122,6 +122,7 @@ run_routing_ci() {
         test_nextflow_execution_config \
         test_docker_entrypoint_options \
         test_docker_image_namespace \
+        test_fsaverage \
         test_megnet_retrained_nextflow_contract \
         test_quality_score_nextflow_contract \
         test_public_shell_scripts \
@@ -157,6 +158,7 @@ run_routing() {
         test_nextflow_execution_config \
         test_docker_entrypoint_options \
         test_docker_image_namespace \
+        test_fsaverage \
         test_install_scripts \
         test_megnet_retrained_nextflow_contract \
         test_quality_score_nextflow_contract \
@@ -189,6 +191,7 @@ print(f"OSL-ephys source: {actual}")
 '
     run_timed_unittest_gate "Scientific MNE/OSL validation" \
         test_deepreject_input \
+        test_core_preprocessing \
         test_epochs_preproc \
         test_ica_category_switches \
         test_meg_import_dataset \

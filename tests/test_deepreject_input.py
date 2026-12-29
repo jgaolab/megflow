@@ -4,9 +4,9 @@ import unittest
 import os
 import subprocess
 import sys
-import types
 from copy import deepcopy
 from argparse import Namespace
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -19,32 +19,11 @@ MEGFLOW_DIR = Path(__file__).resolve().parents[1] / "megflow"
 if str(MEGFLOW_DIR) not in sys.path:
     sys.path.insert(0, str(MEGFLOW_DIR))
 
-osl_wrappers = types.ModuleType("osl_ephys.preprocessing.osl_wrappers")
-osl_wrappers.detect_badchannels = lambda *args, **kwargs: None
-osl_wrappers.detect_badsegments = lambda *args, **kwargs: None
-osl_preprocessing = types.ModuleType("osl_ephys.preprocessing")
-osl_preprocessing.osl_wrappers = osl_wrappers
-osl_ephys = types.ModuleType("osl_ephys")
-osl_ephys.preprocessing = osl_preprocessing
-pyprep_find_noisy = types.ModuleType("tools.pyprep.find_noisy_channels")
-pyprep_find_noisy.NoisyChannels = object
-pyprep = types.ModuleType("tools.pyprep")
-pyprep.find_noisy_channels = pyprep_find_noisy
-with mock.patch.dict(
-    sys.modules,
-    {
-        "osl_ephys": osl_ephys,
-        "osl_ephys.preprocessing": osl_preprocessing,
-        "osl_ephys.preprocessing.osl_wrappers": osl_wrappers,
-        "tools.pyprep": pyprep,
-        "tools.pyprep.find_noisy_channels": pyprep_find_noisy,
-    },
-):
-    import meg_detect_artifacts as detect_artifacts_module
-    from meg_detect_artifacts import main as detect_artifacts_main
-    import tools.deepreject.preprocessing as deepreject_preprocessing
-    from tools.deepreject.config import BADSEGNET_POSTPROCESS
-    from tools.deepreject.postprocess import artifact_probs_to_bad_intervals
+import meg_detect_artifacts as detect_artifacts_module
+from meg_detect_artifacts import main as detect_artifacts_main
+import tools.deepreject.preprocessing as deepreject_preprocessing
+from tools.deepreject.config import BADSEGNET_POSTPROCESS
+from tools.deepreject.postprocess import artifact_probs_to_bad_intervals
 
 
 DEFAULT_DEEPREJECT_PREPROC = [
@@ -616,6 +595,66 @@ class DeepRejectModelInputPreprocessingTests(unittest.TestCase):
             bad_channel_pred=np.array([], dtype=int),
             bad_channel_probs=None,
         )
+
+    def test_bad_segments_round_trip_through_fif_txt_and_ica(self):
+        from run_ica import prepare_ica_input
+
+        cases = [(0, None), (200, None), (3000, None), (200, 0), (200, 123456)]
+        for first_samp, microsecond in cases:
+            with self.subTest(first_samp=first_samp, microsecond=microsecond), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = root / "test_raw.fif"
+                info = mne.create_info(["MEG 001", "MEG 002", "MEG 003"], 100.0, "mag")
+                raw = RawArray(np.zeros((3, 2100)), info, first_samp=first_samp, verbose=False)
+                if microsecond is not None:
+                    raw.set_meas_date(datetime(2020, 1, 1, microsecond=microsecond, tzinfo=timezone.utc))
+                raw.set_annotations(mne.Annotations([1, 20.25], [0.01, 0.25], ["stim", "BAD_manual"]))
+                raw.save(path, verbose=False)
+                prediction = self._empty_prediction()
+                prediction.artifact_probs = np.ones(10)
+                prediction.artifact_folds = np.array([0])
+                prediction.bad_intervals = [(0.0, 20.0)]
+                config = {
+                    "find_bad_segments": {"keep_existing_annotations": True},
+                    "deepreject": {"enabled": True, "preproc": False, "on_error": "raise"},
+                }
+                with mock.patch.object(detect_artifacts_module, "DeepRejectPredictor") as predictor:
+                    predictor.return_value = SimpleNamespace(predict_fif=mock.Mock(return_value=prediction))
+                    detect_artifacts_main(Namespace(
+                        input=str(path), output=tmp, annot=True, config=json.dumps(config),
+                    ))
+
+                sidecar = root / "test_raw_bad_segments.txt"
+                annotations = mne.read_annotations(sidecar)
+                relative = np.array([0.0, 1.0, 20.25])
+                offset = raw.first_time if microsecond is not None else 0.0
+                self.assertEqual(annotations.orig_time, raw.info["meas_date"])
+                np.testing.assert_allclose(annotations.onset, relative + offset, atol=1e-5)
+                np.testing.assert_allclose(annotations.duration, [20, 0.01, 0.25], atol=1e-5)
+                summary = json.loads((root / "deepreject_summary.json").read_text())
+                self.assertEqual(summary["annotation_onset_offset_sec"], offset)
+                self.assertEqual(summary["bad_intervals"][0]["onset_sec"], 0.0)
+                prepared, validation = prepare_ica_input(
+                    path, 2, "meg", root / "test_raw_bad_channels.txt", sidecar,
+                )
+                for result in (mne.io.read_raw_fif(path, verbose=False), prepared):
+                    np.testing.assert_allclose(result.annotations.onset, relative + raw.first_time)
+                    np.testing.assert_allclose(result.annotations.duration, [20, 0.01, 0.25], atol=1e-5)
+                self.assertEqual(validation["bad_samples"], 2025)
+                self.assertEqual(validation["usable_samples"], 75)
+
+    def test_osl_attached_annotations_keep_their_samples(self):
+        raw = RawArray(np.zeros((1, 1000)), mne.create_info(["MEG 001"], 100, "mag"),
+                       first_samp=200, verbose=False)
+
+        def append_osl_segment(raw, picks, **kwargs):
+            if picks == "mag":
+                raw.annotations.append(raw.first_time + 1.0, 0.5, "BAD_osl")
+            return raw
+
+        with mock.patch.object(detect_artifacts_module, "detect_badsegments", append_osl_segment):
+            detect_artifacts_module.find_bad_segments(raw, {"osl": {"segment_len": 100}})
+        np.testing.assert_allclose(raw.annotations.onset, [raw.first_time + 1.0])
 
     def test_window_scores_distinguish_unscored_tail_and_disabled_badsegnet(self):
         raw = self._raw(sfreq=250.0, duration=5.0)

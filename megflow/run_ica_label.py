@@ -21,7 +21,9 @@ from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from tools.ica_classify.ICs_classification import classify_ics
-from utils import set_random_seed
+from utils import set_random_seed, load_bad_chn_seg
+from detector_qc import DetectorFailure, DetectorQC, check_fit
+from mne.annotations import _annotations_starts_stops
 from collections import defaultdict
 
 set_random_seed(2025)
@@ -57,17 +59,9 @@ class DetectorOutcome:
 
 
 def calculate_flat_ratio(signal, threshold=0):
-    """ check ecg/eog signals and calculate flat ratio
-    """
-    flat_count = 0  
-    total_count = len(signal)  
-
-    for i in range(1, total_count):  
-        if abs(signal[i] - signal[i - 1]) <= threshold:  
-            flat_count += 1  
-
-    flat_ratio = flat_count / total_count  
-    return flat_ratio
+    """MNE returns one reference as (1, n_times)."""
+    values = np.asarray(signal).reshape(-1)
+    return float(np.mean(np.abs(np.diff(values)) <= threshold)) if values.size > 1 else 1.0
 
 
 def unique_ints(values, max_value=None):
@@ -608,7 +602,14 @@ def main():
     mne_ic_labels = {'y_pred_proba': [], 'labels': [], 'index': []}
 
     # Load MEG file
+    channels = getattr(args, "fname_bad_channels", None)
+    segments = getattr(args, "fname_bad_segments", None)
+    if bool(channels) != bool(segments):
+        raise ValueError("Provide both bad-channel and bad-segment sidecars")
+    fit = check_fit(args.ica_file, channels, segments)
     raw = mne.io.read_raw(args.raw_data_path, preload=True)
+    if channels:
+        raw = load_bad_chn_seg(raw, channels, segments)
 
     raw_basename = Path(raw.filenames[0]).parent.name
 
@@ -630,6 +631,9 @@ def main():
         print(f"The file {artifact_ic_output_file} already exists, and the data will not be overwritten.")
     else:
         ic_ecg = []
+        qc = DetectorQC(config.get("on_error", "warn"), Path(scores_output_file).with_name("ica_label_qc.json"))
+        for name in ("mne.eog", "mne.ecg", "mne.muscle", "rules", "mne_icalabel", "megnet_retrained"):
+            qc.skipped(name)
         ic_eog = []
         ic_outlier = []
         scores_dict = {
@@ -646,60 +650,43 @@ def main():
 
         if config.get('mne_algorithm',True):
             # mne-python
-            # find which ICs match the EOG pattern
             if categories["eog"]:
-                try:
-                    eog_config = dict(config.get("find_bads_eog", {}) or {})
-                    configured_ch_names = eog_config.get("ch_name")
-                    if configured_ch_names is None:
-                        eog_ch_names = [None]
-                    elif isinstance(configured_ch_names, str):
-                        eog_ch_names = [configured_ch_names]
-                    else:
-                        eog_ch_names = list(configured_ch_names)
-
-                    for ref_ch_name in eog_ch_names:
-                        call_config = dict(eog_config)
-                        call_config["ch_name"] = ref_ch_name
-                        if ref_ch_name is not None:
-                            logging.info("EOG reference channel: %s", ref_ch_name)
-                            eog_signal = raw.copy().pick(ref_ch_name).get_data()
-                            flat_ratio = calculate_flat_ratio(eog_signal)
-                            logging.info("The flat ratio of the EOG signal: %s", flat_ratio)
-                            if flat_ratio > 0.1:
-                                call_config["ch_name"] = None
-
-                        eog_indices, eog_scores = ica.find_bads_eog(
-                            raw, **call_config
-                        )
-                        ic_eog.extend(eog_indices)
-                        logging.info(
-                            "EOG indices: %s, scores: %s",
-                            eog_indices,
-                            eog_scores,
-                        )
-                        print(
-                            f"EOG indices({ref_ch_name}):{eog_indices}"
-                            f"_eog_scores:{eog_scores}"
-                        )
-                        # MNE returns one score vector per EOG reference. Keep the
-                        # strongest signed correlation for each IC in the report.
-                        eog_scores = np.asarray(eog_scores, dtype=float)
-                        if eog_scores.ndim == 2:
-                            strongest = np.nan_to_num(np.abs(eog_scores)).argmax(axis=0)
-                            eog_scores = eog_scores[strongest, np.arange(eog_scores.shape[1])]
-                        mne_ic_labels['index'].extend(eog_indices)
-                        mne_ic_labels['labels'].extend(['EOG']*len(eog_indices))
-                        mne_ic_labels['y_pred_proba'].extend(eog_scores[eog_indices])
-                        for component_idx in eog_indices:
-                            append_component_score(
-                                scores_dict,
-                                "eog",
-                                component_idx,
-                                eog_scores[component_idx],
-                            )
-                except Exception as e:
-                    logging.error(f"[MNE-Python] Error:{e}")
+                eog_config = dict(config.get("find_bads_eog") or {})
+                references = eog_config.pop("ch_name", None)
+                if references is None:
+                    references = [None]
+                    if isinstance(raw, mne.io.BaseRaw) and not len(mne.pick_types(raw.info, eog=True)):
+                        references = []
+                        qc.skipped("mne.eog", "no usable EOG reference")
+                elif isinstance(references, str):
+                    references = [references]
+                if len(references) > 1:
+                    qc.rows.pop("mne.eog", None)
+                for ref in references:
+                    key = "mne.eog" if len(references) == 1 else f"mne.eog.{ref}"
+                    try:
+                        if ref is not None:
+                            if ref in raw.info["bads"]:
+                                raise ValueError(f"EOG reference {ref} is marked bad")
+                            signal = raw.get_data(picks=[ref], reject_by_annotation="omit")
+                            if calculate_flat_ratio(signal) > 0.1:
+                                raise ValueError(f"EOG reference {ref} is flat")
+                        indices, scores = ica.find_bads_eog(raw, ch_name=ref, **eog_config)
+                        # Multi-reference MNE calls return one vector per EOG.
+                        scores = np.asarray(scores, dtype=float)
+                        if scores.ndim == 2:
+                            strongest = np.nan_to_num(np.abs(scores)).argmax(axis=0)
+                            scores = scores[strongest, np.arange(scores.shape[1])]
+                        selected = scores[indices]
+                        ic_eog.extend(indices)
+                        mne_ic_labels["index"].extend(indices)
+                        mne_ic_labels["labels"].extend(["EOG"] * len(indices))
+                        mne_ic_labels["y_pred_proba"].extend(selected)
+                        for component, score in zip(indices, selected):
+                            append_component_score(scores_dict, "eog", component, score)
+                        qc.result(key, len(indices))
+                    except Exception as exc:
+                        qc.failure(key, exc)
 
             ic_eog = list(set(ic_eog))
             print(f"[MNE-Python]ic_eog:{ic_eog}")
@@ -707,13 +694,16 @@ def main():
             if categories["ecg"]:
                 try:
                     # check ecg flat.
-                    if config["find_bads_ecg"]['ch_name'] is not None:
-                        ecg_signal = raw.copy().pick(config["find_bads_ecg"]['ch_name']).get_data()
+                    ecg_config = dict(config.get("find_bads_ecg") or {})
+                    if ecg_config.get("ch_name") is not None:
+                        if ecg_config["ch_name"] in raw.info["bads"]:
+                            raise ValueError("ECG reference is marked bad")
+                        ecg_signal = raw.get_data(picks=[ecg_config["ch_name"]], reject_by_annotation="omit")
                         flat_ratio = calculate_flat_ratio(ecg_signal)
                         print("The flat ratio of ecg signal:", flat_ratio)
                         if flat_ratio > 0.1:
-                            config["find_bads_ecg"]['ch_name'] = None
-                    ecg_indices, ecg_scores = ica.find_bads_ecg(raw, **config.get("find_bads_ecg", {}))
+                            raise ValueError("ECG reference is flat")
+                    ecg_indices, ecg_scores = ica.find_bads_ecg(raw, **ecg_config)
                     print("ECG indices:", ecg_indices,ecg_scores)
                     mne_ic_labels['index'].extend(ecg_indices)
                     mne_ic_labels['labels'].extend(['ECG'] * len(ecg_indices))
@@ -721,8 +711,9 @@ def main():
                     ic_ecg.extend(ecg_indices)
                     for component_idx in ecg_indices:
                         append_component_score(scores_dict, "ecg", component_idx, ecg_scores[component_idx])
+                    qc.result("mne.ecg", len(ecg_indices))
                 except Exception as e:
-                    logging.error(e)
+                    qc.failure("mne.ecg", e)
 
             if categories["outlier"]:
                 try:
@@ -733,8 +724,9 @@ def main():
                     mne_ic_labels['labels'].extend(['MUSCLE'] * len(muscle_indices))
                     mne_ic_labels['y_pred_proba'].extend(muscle_scores[muscle_indices])
                     ic_outlier.extend(muscle_indices)
-                except RuntimeError as e:
-                    logging.error(e)
+                    qc.result("mne.muscle", len(muscle_indices))
+                except Exception as e:
+                    qc.failure("mne.muscle", e)
 
             print("mne_ic_labels:",mne_ic_labels)
 
@@ -754,7 +746,8 @@ def main():
                     "collect_eog_rules": categories["eog"],
                     "collect_outlier_rules": categories["outlier"],
                 })
-                marked_ics,marked_ics_dict = classify_ics(ica_source_file,ica_fit_file,explained_var_file,ica_classify_config)
+                marked_ics, marked_ics_dict = classify_ics(
+                    ica_source_file, ica_fit_file, explained_var_file, ica_classify_config, qc=qc)
                 rule_categories = filter_category_indices(
                     {
                         "ecg": marked_ics_dict.get('ic_ecg', []),
@@ -780,8 +773,11 @@ def main():
                 print("ic_eog:",ic_eog)
                 print("ic_outlier:",ic_outlier)
 
+                qc.rows.pop("rules", None)
+            except DetectorFailure:
+                raise
             except Exception as e:
-                logging.error(f"ICA_classify Error:{e}")
+                qc.failure("rules", e)
 
         ica_sources_file = (
             Path(args.ica_sources_file)
@@ -790,17 +786,38 @@ def main():
         )
         if not ica_sources_file.is_file():
             ica_sources_file = None
-        megnet_outcomes = run_configured_megnet_detectors(
-            config,
-            raw,
-            ica,
-            ica_sources_file=ica_sources_file,
-        )
+        megnet_outcomes = {}
+        model_raw = raw
+        if (channels and (categories["ecg"] or categories["eog"])
+                and (config.get("mne_icalabel", True) or config.get("megnet_retrained", False))):
+            bad_starts, bad_stops = _annotations_starts_stops(raw, ["BAD"])
+            if np.any(bad_stops > bad_starts):
+                # Both backends read all source samples, without reject_by_annotation.
+                # Recompute sources on the same compacted samples as ICA.fit.
+                model_raw = mne.io.RawArray(raw.get_data(reject_by_annotation="omit"),
+                                            raw.info.copy(), first_samp=raw.first_samp)
+                ica_sources_file = None
+                qc.metadata["megnet_usable_samples"] = int(model_raw.n_times)
+        if categories["ecg"] or categories["eog"]:
+            for method in ("mne_icalabel", "megnet_retrained"):
+                if not config.get(method, method == "mne_icalabel"):
+                    continue
+                selected = dict(config, mne_icalabel=method == "mne_icalabel",
+                                megnet_retrained=method == "megnet_retrained")
+                try:
+                    megnet_outcomes.update(run_configured_megnet_detectors(
+                        selected, model_raw, ica, ica_sources_file=ica_sources_file))
+                except Exception as exc:
+                    qc.failure(method, exc)
         scores_dict["methods"] = {
             method_name: outcome.detail
             for method_name, outcome in megnet_outcomes.items()
         }
         for method_name, outcome in megnet_outcomes.items():
+            if outcome.detail["status"] == "failed":
+                qc.failure(method_name, RuntimeError(outcome.detail["error"]["message"]))
+                continue
+            qc.result(method_name, len(outcome.artifact_indices))
             merge_detector_scores(scores_dict, outcome)
             ic_ecg.extend(outcome.ecg_indices)
             ic_eog.extend(outcome.eog_indices)
@@ -843,16 +860,24 @@ def main():
             marked_output_mode=marked_output_mode,
             n_components=n_components,
         )
+        if channels:
+            starts, stops = _annotations_starts_stops(raw, ["BAD"], invert=True)
+            scores_dict["input"] = {"bad_channels": list(raw.info["bads"]),
+                                    "bad_samples": int(raw.n_times - (stops - starts).sum())}
+        previous = previous_marked_metadata or {}
+        basis = fit.get("basis_sha256")
+        review = bool(marked_output_mode != "auto" and written_indices and (
+            previous.get("review_required") or (basis and previous.get("basis_sha256") != basis)))
+        scores_dict["marked_components"].update(basis_sha256=basis, review_required=review)
+        scores_dict["detector_qc"] = qc.save(review_required=review)
         temporary_scores_file = f"{scores_output_file}.tmp"
         with open(temporary_scores_file, "w", encoding="utf-8") as handle:
             json.dump(scores_dict, handle, ensure_ascii=False, indent=4)
             handle.write("\n")
         os.replace(temporary_scores_file, scores_output_file)
 
-        write_marked_component_indices(
-            artifact_ic_output_file,
-            written_indices,
-        )
+        if marked_output_mode == "auto":
+            write_marked_component_indices(artifact_ic_output_file, written_indices)
         if marked_output_mode != "auto":
             print(
                 "Existing manually selected ICA components were preserved; "
@@ -865,6 +890,8 @@ def main():
 def parse_arguments():
     parser = argparse.ArgumentParser(description="Automatically label ICA components as artifacts using mne-icalabel.")
     parser.add_argument('--raw_data_path', required=True, help='Path to raw data file')
+    parser.add_argument('--fname_bad_channels')
+    parser.add_argument('--fname_bad_segments')
     parser.add_argument('--ica_file', required=True, help='Path to the precomputed ICA file.')
     parser.add_argument('--ica_sources_file', default=None, help='Optional matching precomputed ICA sources FIF.')
     parser.add_argument('--output_dir', required=True, help='Path to save the ICA-labelled file.(marked_components.txt)')

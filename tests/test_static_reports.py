@@ -902,6 +902,50 @@ class StaticQualityScoreTests(unittest.TestCase):
 
 
 class StaticArtifactOverviewTests(unittest.TestCase):
+    def test_detector_and_ica_failures_visible_even_without_final_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pre = root / "preprocessed"
+            artifact = pre / "artifact_report" / "fixture"
+            ica = pre / "ica_report" / "fixture"
+            for folder in (artifact, ica):
+                folder.mkdir(parents=True)
+            (artifact / "artifact_qc.json").write_text(json.dumps({
+                "status": "partial_failure", "detectors": {
+                    "channels.osl.grad": {"status": "failed", "error": "reason <unsafe>"},
+                    "channels.osl.mag": {"status": "clean"},
+                }}))
+            (ica / "ica_fit.json").write_text(json.dumps({
+                "status": "failed", "attempts": [
+                    {"algorithm": "fastica", "n_iter": 1000, "converged": False}]}))
+            output = root / "report"
+            summary = static_report.collect_subject_data(
+                "fixture", root, output, dict(static_report.DEFAULT_THRESHOLDS))
+            messages = [alarm["message"] for alarm in summary["alarms"]]
+            self.assertTrue(any("partial_failure" in m for m in messages), messages)
+            self.assertTrue(any("ICA fit" in m for m in messages), messages)
+            static_report.build_subject_html(summary, output)
+            page = next(output.rglob("*.html")).read_text()
+            for value in ("channels.osl.grad", "reason &lt;unsafe&gt;", "fastica", "1000"):
+                self.assertIn(value, page)
+
+    def test_undated_txt_segments_use_the_waveform_time_axis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subject = root / "preprocessed" / "sub-01"
+            artifacts = root / "preprocessed" / "artifact_report" / "sub-01"
+            subject.mkdir(parents=True)
+            artifacts.mkdir(parents=True)
+            info = mne.create_info(["MEG 001"], 100.0, "mag")
+            raw = mne.io.RawArray(np.zeros((1, 1000)), info, first_samp=200, verbose=False)
+            raw.save(subject / "sub-01_preproc-raw.fif", verbose=False)
+            mne.Annotations([0.5], [1.0], ["BAD_test"]).save(artifacts / "sub-01_bad_segments.txt")
+            summary = static_report.collect_subject_data(
+                "sub-01", root, root / "report", dict(static_report.DEFAULT_THRESHOLDS),
+            )
+            rows = summary["artifacts"]["bad_segment_rows"]
+            self.assertEqual(rows[0]["onset_sec"], raw.first_time + 0.5)
+
     def test_artifact_gallery_keeps_mask_and_waveform_as_separate_groups(self):
         rendered = static_report.render_artifact_gallery(
             [

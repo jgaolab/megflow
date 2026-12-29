@@ -249,10 +249,11 @@ String megflowCodeDir(Map effectiveConfig = [:]) {
 String megflowImplementationFingerprint(def codeDirValue) {
     def codeDir = new File(codeDirValue.toString())
     def topLevelScripts = [
-        'anat_get_t1w_file_in_bids.py', 'apply_ica.py', 'compute_covariance.py',
+        'anat_get_t1w_file_in_bids.py', 'annotation_timing.py', 'apply_ica.py', 'compute_covariance.py',
         'coregistration.py', 'create_pseudomri.py', 'epochs.py',
-        'epochs_preproc.py', 'forward_solution.py', 'generate_bem.py',
+        'detector_qc.py', 'epochs_preproc.py', 'forward_solution.py', 'generate_bem.py',
         'meg_detect_artifacts.py', 'meg_import_dataset.py',
+        'tools/osl-ephys/osl_ephys/preprocessing/osl_wrappers.py',
         'meg_preproc_osl.py', 'meg_quality_control.py', 'mri_import_dataset.py',
         'run_ica.py', 'run_ica_label.py', 'source_localization.py', 'utils.py'
     ].collect { name -> new File(codeDir, name) }
@@ -270,6 +271,8 @@ String icaLabelImplementationFingerprint(def codeDirValue) {
     def codeDir = new File(codeDirValue.toString())
     return filesSha256([
         new File(codeDir, 'run_ica_label.py'),
+        new File(codeDir, 'detector_qc.py'),
+        new File(codeDir, 'tools/ica_classify/ICs_classification.py'),
         new File(codeDir, 'utils.py'),
         new File(codeDir, 'tools/megnet_retrained/__init__.py'),
         new File(codeDir, 'tools/megnet_retrained/inference.py'),
@@ -1230,10 +1233,12 @@ process run_freesurfer {
     path "freesurfer-head-surface.guard", emit: freesurfer_head_surface_cache_guard
 
     script:
+    prepare_template = "${megflowCodeDir(effective_config)}/prepare_fsaverage.py"
     """
     # MEGFLOW_T1_INPUT=${t1_input_hash}
+    # MEGFLOW_TEMPLATE_SHA256=${fileSha256(prepare_template)}
     set -euo pipefail
-    mkdir -p "${fs_subjects_dir}"
+    python3 "${prepare_template}" "${fs_subjects_dir}"
     subject_dir="${fs_subjects_dir}/${subject_name}"
 
     if [ -f "\${subject_dir}/scripts/recon-all.done" ]; then
@@ -1282,6 +1287,7 @@ process run_deepprep {
 
     script:
     output_dir = "${preproc_dir}/deepprep/${subject_name}"
+    prepare_template = "${megflowCodeDir(effective_config)}/prepare_fsaverage.py"
     deepprep_device = cfgText(effective_config, ['anatomy', 'deepprep_device'], 'cpu')
     fs_license_file = cfgText(effective_config, ['anatomy', 'fs_license_file'], '/fs_license.txt')
     mri_import_subject_id = subject_name.replaceFirst(/^sub-/, '')
@@ -1320,7 +1326,13 @@ process run_deepprep {
     "\${deepprep_command}" "\${run_deepprep_args[@]}"
 
     kill -9 \$(pgrep redis-server) || true
-    cp -rf "${output_dir}/Recon/"* "${fs_subjects_dir}/"
+    # MEGFLOW_TEMPLATE_SHA256=${fileSha256(prepare_template)}
+    python3 "${prepare_template}" "${fs_subjects_dir}" --source "${output_dir}/Recon/fsaverage"
+    for item in "${output_dir}/Recon/"*; do
+        if [[ "\${item##*/}" != fsaverage ]]; then
+            cp -rf "\${item}" "${fs_subjects_dir}/"
+        fi
+    done
     ln -s "${fs_subjects_dir}/${subject_name}/scripts/recon-all.done" deepprep-reconstruction.guard
     """
 
@@ -1588,7 +1600,7 @@ process detect_artifacts {
 
     script:
     script_name = "${megflowCodeDir(effective_config)}/meg_detect_artifacts.py"
-    code_hash = filesSha256([script_name, "${megflowCodeDir(effective_config)}/utils.py", "${megflowCodeDir(effective_config)}/tools/deepreject/preprocessing.py"])
+    code_hash = filesSha256([script_name, "${megflowCodeDir(effective_config)}/annotation_timing.py", "${megflowCodeDir(effective_config)}/utils.py", "${megflowCodeDir(effective_config)}/tools/deepreject/preprocessing.py"])
     raw_subject_basename = file(preproc_raw_path).getBaseName()
     raw_subject_parent = file(preproc_raw_path).getParent().getName()
     artifact_config = new LinkedHashMap(moduleConfig(effective_config, 'artifacts'))
@@ -1600,6 +1612,7 @@ process detect_artifacts {
     mkdir -p "${preproc_dir}/artifact_report/${raw_subject_parent}"
     python ${script_name} \\
         --input "${preproc_raw_path}" \\
+        --refresh-existing \\
         --output "${preproc_dir}/artifact_report/${raw_subject_parent}" \\
         --config '${artifact_config_json}'
     ln -s "${preproc_dir}/artifact_report/${raw_subject_parent}/${raw_subject_basename}_bad_channels.txt" bad-channels-output.guard
@@ -1608,7 +1621,7 @@ process detect_artifacts {
 
     stub:
     script_name = "${megflowCodeDir(effective_config)}/meg_detect_artifacts.py"
-    code_hash = filesSha256([script_name, "${megflowCodeDir(effective_config)}/utils.py", "${megflowCodeDir(effective_config)}/tools/deepreject/preprocessing.py"])
+    code_hash = filesSha256([script_name, "${megflowCodeDir(effective_config)}/annotation_timing.py", "${megflowCodeDir(effective_config)}/utils.py", "${megflowCodeDir(effective_config)}/tools/deepreject/preprocessing.py"])
     raw_subject_basename = file(preproc_raw_path).getBaseName()
     raw_subject_parent = file(preproc_raw_path).getParent().getName()
     """
@@ -1643,6 +1656,15 @@ process run_ica {
     ica_config = moduleConfig(effective_config, 'ica')
     ica_output_dir = processOutputDir('ica')
     num_ic = cfgGet(ica_config, ['num_components'], 0.9999)
+    max_iter = cfgText(ica_config, ['max_iter'], 'auto')
+    fallback = cfgText(ica_config, ['fallback_method'], '')
+    if (!(max_iter == 'auto' || max_iter ==~ /[1-9][0-9]*/)) {
+        throw new IllegalArgumentException("ica.max_iter must be auto or a positive integer")
+    }
+    if (!(fallback in ['', 'infomax', 'picard'])) {
+        throw new IllegalArgumentException("ica.fallback_method must be null, infomax or picard")
+    }
+    fallback_arg = fallback ? "--fallback-method ${fallback}" : ''
     compute_explained_variance = cfgBool(ica_config, ['compute_explained_variance'], false)
     ica_seed = cfgGet(effective_config, ['seeds', 'ica'], 2025)
     """
@@ -1651,6 +1673,7 @@ process run_ica {
         --raw_file "${preproc_raw_path}" \\
         --output_dir "${preproc_dir}/${ica_output_dir}" \\
         --num_IC ${num_ic} \\
+        --refit --max-iter ${max_iter} ${fallback_arg} \\
         --fname_bad_channels "${bad_channels}" \\
         --fname_bad_segments "${bad_segments}" \\
         --seed ${ica_seed} \\
@@ -1701,6 +1724,8 @@ process run_ic_label {
         --raw_data_path "${preproc_raw_path}" \\
         --ica_file "${ica_file_path}" \\
         --ica_sources_file "${ica_source}" \\
+        --fname_bad_channels "${bad_channels}" \\
+        --fname_bad_segments "${bad_segments}" \\
         --output_dir "${preproc_dir}/${ica_output_dir}" \\
         --refresh-existing \\
         --config '${ic_label_config}'

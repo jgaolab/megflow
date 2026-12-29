@@ -16,6 +16,7 @@ from PIL import Image
 from streamlit_shortcuts import add_shortcuts
 from reports.utils import filter_files_by_keyword
 from reports.utils import in_docker
+from annotation_timing import save_bad_segments, sidecar_offset
 
 mne.viz.set_browser_backend("matplotlib")
 
@@ -123,7 +124,7 @@ def create_interactive_waveform_with_channels(
     onset_time,
     duration,
     bad_segments_list,
-    first_time,
+    annotation_offset,
     channel_names,
     bad_channels,
     channels_to_toggle,
@@ -143,8 +144,8 @@ def create_interactive_waveform_with_channels(
         显示的时间长度
     bad_segments_list : list
         坏段列表 [(onset, duration, description), ...]
-    first_time : float
-        数据起始时间（绝对时间）
+    annotation_offset : float
+        坏段文件相对波形起点的时间偏移（秒）
     channel_names : list
         当前显示的通道名列表
     bad_channels : list
@@ -315,7 +316,7 @@ def create_interactive_waveform_with_channels(
     segment_customdata = []
 
     for idx, (seg_onset, seg_duration, seg_desc) in enumerate(bad_segments_list):
-        seg_onset_rel = seg_onset - first_time
+        seg_onset_rel = seg_onset - annotation_offset
 
         # 判断坏段是否在当前显示范围内
         if seg_onset_rel < onset_time + duration and seg_onset_rel + seg_duration > onset_time:
@@ -572,6 +573,7 @@ with st.sidebar:
         bad_channels_file = artifact_dir / f"{selected_file_stem}_bad_channels.txt"
         if not bad_segments_file.exists():
             st.error("Bad-segment file does not exist.")
+            st.stop()
         else:
             annotations = load_bad_segments(bad_segments_file)
 
@@ -809,7 +811,8 @@ if selected_file:
     )
 
     current_channels = get_current_channels(chn_info_jl, st.session_state.current_channel_group)
-    annotations_orig_time = get_info_dict(chn_info_jl, "raw.annotations.orig_time")
+    annotations_orig_time = annotations.orig_time
+    annotation_offset = sidecar_offset(first_time, annotations_orig_time)
     waveform_path = get_plot_path(check_plots_dir,current_onset, st.session_state.current_channel_group, "waveform")
     if waveform_path:
         try:
@@ -824,7 +827,7 @@ if selected_file:
                 current_onset,
                 CONFIG["TIME_PER_PLOT"],
                 bad_segments_list,
-                first_time,
+                annotation_offset,
                 current_channels,
                 bad_channels,
                 st.session_state.channels_to_toggle,
@@ -878,9 +881,8 @@ if selected_file:
                         for box in sel["box"]:
                             if "x" in box and len(box["x"]) == 2:
                                 x_range = box["x"]
-                                onset_rel = current_onset - first_time
-                                if min(x_range) >= onset_rel:
-                                    sel_start = max(min(x_range), onset_rel)
+                                if min(x_range) >= current_onset:
+                                    sel_start = min(x_range)
                                     sel_end = max(x_range)
                                     duration_sel = sel_end - sel_start
 
@@ -937,7 +939,7 @@ if selected_file:
                     st.markdown("**🗑️ Delete:**")
                     _bad_seg_df = annotations.to_data_frame(time_format=None)
                     # 添加时间转换
-                    _bad_seg_df["onset"] = _bad_seg_df["onset"] - first_time
+                    _bad_seg_df["onset"] = _bad_seg_df["onset"] - annotation_offset
                     drop = [i for i in st.session_state.segments_to_delete]
                     drop_seg_df = _bad_seg_df.iloc[drop].reset_index(drop=True)
                     # 重命名列以显示相对时间
@@ -988,8 +990,7 @@ if selected_file:
             st.markdown("#### Bad-segment list")
             if annotations and len(annotations) > 0:
                 bad_seg_df = annotations.to_data_frame(time_format=None)
-                bad_seg_df["onset"] = bad_seg_df["onset"] - first_time
-                print("debug:first_time",first_time)
+                bad_seg_df["onset"] = bad_seg_df["onset"] - annotation_offset
                 bad_seg_df = bad_seg_df.rename(
                     columns={"onset": "onset (rel)", "duration": "duration", "description": "desc"}
                 )
@@ -1011,7 +1012,7 @@ if selected_file:
 
             bad_seg_df_edited = st.data_editor(bad_seg_df, num_rows="dynamic", width="stretch", height=300)
             bad_seg_df_edited.dropna(inplace=True)
-            bad_seg_df_edited["onset"] = bad_seg_df_edited["onset (rel)"] + first_time
+            bad_seg_df_edited["onset"] = bad_seg_df_edited["onset (rel)"] + annotation_offset
 
         col1, col2, col3 = st.columns([1, 1, 1])
         with col2:
@@ -1026,10 +1027,10 @@ if selected_file:
                         description=bad_seg_df_edited["desc"].tolist(),
                         orig_time=annotations_orig_time,
                     )
-                    annot.save(bad_segments_file, overwrite=True)
+                    save_bad_segments(annot, bad_segments_file)
                 else:
                     empty = mne.Annotations([], [], [], orig_time=annotations_orig_time)
-                    empty.save(bad_segments_file, overwrite=True)
+                    save_bad_segments(empty, bad_segments_file)
 
                 bad_ch_df.to_csv(bad_channels_file, header=False, index=False, sep="\n")
 

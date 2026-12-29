@@ -600,6 +600,9 @@ else:
             total_components = len(topo_files)
 
             def save_marked_components():
+                metadata = st.session_state["ecg_eog_scores"].setdefault("marked_components", {})
+                metadata.update(mode="preserved_manual", review_required=False,
+                                written_indices=sorted(st.session_state["marked_components"]))
                 with open(MARKED_FILE, "w") as f:
                     f.write("\n".join(map(str, sorted(st.session_state["marked_components"]))))
 

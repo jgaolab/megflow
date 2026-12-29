@@ -5,6 +5,7 @@ import json
 import os
 import math
 import warnings
+import hashlib
 from numbers import Integral
 import numpy as np
 import mne
@@ -17,7 +18,10 @@ from scipy.stats import kurtosis
 from scipy.io import loadmat
 from PIL import Image, ImageDraw, ImageFont
 from mne.annotations import _annotations_starts_stops
+from annotation_timing import standalone_annotations
 from mne.preprocessing import ICA, read_ica
+from sklearn.exceptions import ConvergenceWarning
+from detector_qc import check_fit, file_digest, write_json
 from utils import load_bad_chn_seg
 
 mne.viz.set_browser_backend('matplotlib')
@@ -429,6 +433,44 @@ def save_component_property_figures(fig_list, subj_res_path_ica, raw, ica, compu
     return explained_var_list
 
 
+def fit_checked_ica(raw, n_components, modality, seed, fit_path, *, max_iter="auto", fallback_method=None):
+    """Fail closed: only return a solver result with evidence of convergence."""
+    if fallback_method not in (None, "infomax", "picard"):
+        raise ValueError("fallback_method must be infomax, picard or null")
+    attempts = []
+    picks = _ica_picks(raw, modality)
+    for method in ["fastica"] + ([fallback_method] if fallback_method else []):
+        attempt = {"algorithm": method, "converged": False, "n_iter": None}
+        attempts.append(attempt)
+        try:
+            model = ICA(n_components=n_components, method=method, random_state=seed,
+                        max_iter=max_iter if method == "fastica" else "auto")
+            attempt["max_iter"] = int(model.max_iter)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ConvergenceWarning)
+                model.fit(raw, picks=picks, reject_by_annotation=True)
+            convergence = []
+            for warning in caught:
+                if issubclass(warning.category, ConvergenceWarning) or "converg" in str(warning.message).lower():
+                    convergence.append(str(warning.message))
+                else:
+                    warnings.warn(warning.message, stacklevel=2)
+            attempt.update(n_iter=int(model.n_iter_), warnings=convergence)
+            # FastICA emits ConvergenceWarning. Other solvers can hit their
+            # iteration limit without warning; do not certify that result.
+            if not convergence and model.n_iter_ < model.max_iter:
+                attempt["converged"] = True
+                return model, attempts
+            warnings.warn(f"{method} ICA did not converge after {model.n_iter_} iterations")
+        except Exception as exc:
+            attempt["error"] = str(exc)
+            write_json(fit_path, {"status": "failed", "attempts": attempts})
+            raise
+    write_json(fit_path, {"status": "failed", "attempts": attempts})
+    raise RuntimeError("ICA did not converge; not saving or classifying the model. "
+                       "Inspect ica_fit.json, usable samples and ica.max_iter or set ica.fallback_method.")
+
+
 def run_ica(
     subj_tag,
     subj_res_path,
@@ -441,6 +483,9 @@ def run_ica(
     fname_bad_segments,
     random_seed,
     compute_explained_variance=False,
+    refit=False,
+    max_iter="auto",
+    fallback_method=None,
 ):
     figs = []
     subj_res_path = Path(subj_res_path)
@@ -449,7 +494,10 @@ def run_ica(
     subj_res_path_ica.mkdir(parents=True, exist_ok=True)
     compute_explained_variance = bool(compute_explained_variance)
     ica_path = subj_res_path / fn_ica
-    fit_required = not ica_path.exists()
+    fit_path = subj_res_path / "ica_fit.json"
+    fit_required = refit or not ica_path.exists()
+    if fit_required:
+        write_json(fit_path, {"status": "pending", "attempts": []})
     raw, input_validation = prepare_ica_input(
         fn_data=fn_data,
         n_components=n_IC,
@@ -462,20 +510,25 @@ def run_ica(
     )
     raw.load_data()
     raw_ = raw
-    remove_stale_component_property_outputs(subj_res_path, subj_res_path_ica, compute_explained_variance)
 
     if fit_required:
-        ica = ICA(n_components=input_validation["requested_components"],
-                method='fastica',
-                max_iter='auto', 
-                random_state=random_seed)
-
-        picks = _ica_picks(raw_, modality)
-
-        ica.fit(raw_, picks=picks, reject_by_annotation=True)
-        ica.save(ica_path)
+        ica, attempts = fit_checked_ica(raw, input_validation["requested_components"], modality,
+                                        random_seed, fit_path, max_iter=max_iter,
+                                        fallback_method=fallback_method)
+        ica.save(ica_path, overwrite=True)
+        basis = hashlib.sha256(json.dumps(ica.ch_names).encode())
+        basis.update(np.ascontiguousarray(ica.get_components()).tobytes())
+        write_json(fit_path, {
+            "status": "converged", "algorithm": ica.method, "n_iter": int(ica.n_iter_),
+            "attempts": attempts, "n_samples": int(ica.n_samples_),
+            "basis_sha256": basis.hexdigest(), "model_sha256": file_digest(ica_path),
+            "bad_channels_sha256": file_digest(fname_bad_channels),
+            "bad_segments_sha256": file_digest(fname_bad_segments),
+        })
     else:
+        check_fit(ica_path, fname_bad_channels, fname_bad_segments)
         ica = read_ica(str(ica_path))
+    remove_stale_component_property_outputs(subj_res_path, subj_res_path_ica, compute_explained_variance)
     
     fig_list = []
     try:
@@ -524,7 +577,9 @@ def run_ica(
     if 'ctf_head_t' in raw.info:
         info = mne.create_info(ch_names=ica_sources.ch_names, ch_types=ica_sources.get_channel_types(),
                                sfreq=raw.info['sfreq'])
-        ica_sources = mne.io.RawArray(ica_sources.get_data(), info)
+        ica_sources = mne.io.RawArray(ica_sources.get_data(), info, first_samp=raw.first_samp)
+        ica_sources.set_meas_date(raw.info["meas_date"])
+        ica_sources.set_annotations(standalone_annotations(raw), on_missing="ignore")
 
     ica_sources.save(fname_ica_sources,overwrite=True)
 
@@ -554,6 +609,8 @@ def run_ica(
     # plot ica comp topo
     try:
         figs = ica.plot_components(show=False)
+        if not isinstance(figs, (list, tuple)):
+            figs = [figs]
         for i in list(np.linspace(0, n - 1, n).astype(int)):
             if i < n - 1:
                 figs[i].savefig(os.path.join(subj_res_path_ica,
@@ -577,6 +634,9 @@ def parse_arguments():
     parser.add_argument('--output_dir', required=True, help='Path to save ICA plots and related files')
     parser.add_argument('--fname_bad_channels', required=True, help='Path to the bad channels file')
     parser.add_argument('--fname_bad_segments', required=True, help='Path to the bad segments file')
+    parser.add_argument('--refit', action='store_true', help='Do not reuse an existing ICA model')
+    parser.add_argument('--max-iter', default='auto')
+    parser.add_argument('--fallback-method', choices=['infomax', 'picard'])
     parser.add_argument('--seed', required=False, default=2025, help='Random seed for ICA')
     parser.add_argument(
         '--compute_explained_variance',
@@ -621,6 +681,9 @@ def main():
         fname_bad_segments=args.fname_bad_segments,
         random_seed=random_seed,
         compute_explained_variance=args.compute_explained_variance,
+        refit=args.refit,
+        max_iter="auto" if args.max_iter == "auto" else int(args.max_iter),
+        fallback_method=args.fallback_method,
     )
 
 

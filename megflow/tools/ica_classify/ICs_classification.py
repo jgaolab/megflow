@@ -292,15 +292,17 @@ def find_ecg_ics(ica_sources_raw,time_start=0, time_segment=10, time_segment_rat
 
     is_periodics = []
     # ica_sources_raw.crop(0, time_segment)
-    total_duration = ica_sources_raw.times[-1]
+    ica_sources_raw.filter(l_freq=l_freq, h_freq=h_freq, picks="all",
+                           skip_by_annotation=("edge", "bad"))
+    ica_sources_data, valid_times = ica_sources_raw.get_data(
+        reject_by_annotation="omit", return_times=True)
+    total_duration = ica_sources_data.shape[-1] / fs
 
     # update parameters
     ts_ecg_num_max = (total_duration / time_segment) * ts_ecg_num_max
     # peak_std_threshold = (total_duration / time_segment) * peak_std_threshold
     time_segment = (total_duration / time_segment) * time_segment # 必须最后
 
-    ica_sources_raw.filter(l_freq=l_freq, h_freq=h_freq)
-    ica_sources_data = ica_sources_raw.get_data()
     ic_nums = ica_sources_data.shape[0]
     ecg_list = []  # Store indices of ICs considered ECG-like
 
@@ -321,7 +323,7 @@ def find_ecg_ics(ica_sources_raw,time_start=0, time_segment=10, time_segment_rat
         # ic_signal = replace_outliers(ic_signal, z_threshold=6, fill_method='neighbor')
 
         fs = ica_sources_raw.info['sfreq']
-        t = ica_sources_raw.times
+        t = valid_times
 
         # Square or fourth power operation to enhance QRS wave amplitude
         ecg_signal = ic_signal ** 4
@@ -934,8 +936,12 @@ def _boolean_config(config, key, default):
     return value
 
 
-def classify_ics(ica_source_file,ica_fit_file,explained_var_file=None,config=None):
+def classify_ics(ica_source_file, ica_fit_file, explained_var_file=None, config=None, *, qc=None):
+    from detector_qc import DetectorQC
     config = config or {}
+    qc = qc or DetectorQC(config.get("on_error", "warn"))
+    for rule in ("ecg", "variance", "psd", "eog", "template"):
+        qc.skipped("rules." + rule, "disabled or missing prerequisite")
     ica_sources_raw = mne.io.read_raw_fif(ica_source_file, preload=True)
     meg_vendor = config.get('meg_vendor','auto')
     meg_vendor_by_dataset = config.get("meg_vendor_by_dataset") or config.get("meg_vendor_map") or {}
@@ -990,8 +996,10 @@ def classify_ics(ica_source_file,ica_fit_file,explained_var_file=None,config=Non
                 print(f"IC_num:{_ic_num}  fontal_occip_power:{occipital_frontal_power}__other_power_brain:{other_power_2}")
                 if (temporal_occip_power > other_power) or (occipital_frontal_power > other_power_2):
                     ecg_exclude_ics.append(_ic_num)
+            qc.result("rules.ecg", len(ecg_exclude_ics))
         except Exception as e:
-            print("ECG rules error:", e)
+            ecg_exclude_ics = []
+            qc.failure("rules.ecg", e)
 
         print("[IC_classify]ECG abnormal list:", ecg_exclude_ics)
         exclude_ics_dict['ic_ecg'].extend(ecg_exclude_ics)
@@ -1016,8 +1024,10 @@ def classify_ics(ica_source_file,ica_fit_file,explained_var_file=None,config=Non
                 if value > explained_var_threshold:
                     exp_var_ics.append(ic_num)
                     print(f"Explained Var Threshold:{explained_var_threshold} < {value:.4f}-Ic_num:", ic_num)
+            qc.result("rules.variance", len(exp_var_ics))
         except Exception as e:
-            print("Explained variance rules error:", e)
+            exp_var_ics = []
+            qc.failure("rules.variance", e)
     else:
         print(f"Explained variance outlier rules skipped; disabled, not requested, or file is missing: {explained_var_file}")
 
@@ -1039,11 +1049,13 @@ def classify_ics(ica_source_file,ica_fit_file,explained_var_file=None,config=Non
                 exclude_ics_dict['ic_outlier'].extend(abnormal_psd_ics)
             else:
                 print("[IC_classify]PSD outlier collection skipped because ic_outlier is disabled.")
+            qc.result("rules.psd", len(set(abnormal_psd_ics + lowfreqHz_ics)))
         except Exception as e:
-            print("PSD rules error:", e)
+            lowfreqHz_ics = []
+            qc.failure("rules.psd", e)
 
     # EOG # 双侧额颞能量高、且psd小于10Hz高占比
-    if collect_eog_rules:
+    if collect_eog_rules and qc.rows["rules.psd"]["status"] in ("clean", "detected"):
         try:
             brain_areas_dict = ics_topomap_distribution(ica_fit_file, ica_sources_raw.copy(), lowfreqHz_ics)
             # print("brain_areas_dict(low freq&EOG):",brain_areas_dict)
@@ -1059,8 +1071,9 @@ def classify_ics(ica_source_file,ica_fit_file,explained_var_file=None,config=Non
                     print(f"[IC_classify]EOG ICs:{ic_num}")
                     eog_ics.append(ic_num)
             exclude_ics_dict['ic_eog'].extend(eog_ics)
+            qc.result("rules.eog", len(eog_ics))
         except Exception as e:
-            print("ICs_topomap_distribution error:", e)
+            qc.failure("rules.eog", e)
 
     # Newly: TopoMap Template Similarity of ECG&EOG.
     if collect_ecg_rules or collect_eog_rules:
@@ -1079,8 +1092,9 @@ def classify_ics(ica_source_file,ica_fit_file,explained_var_file=None,config=Non
                 exclude_ics_dict["ic_eog"].extend(ecg_eog_dict["ic_eog"])
             if collect_ecg_rules:
                 exclude_ics_dict["ic_ecg"].extend(ecg_eog_dict["ic_ecg"])
+            qc.result("rules.template", len(set(ecg_eog_dict["ic_ecg"] + ecg_eog_dict["ic_eog"])))
         except Exception as e:
-            print("TemplateSimilarity Error:", e)
+            qc.failure("rules.template", e)
 
     for category in list(exclude_ics_dict):
         exclude_ics_dict[category] = sorted(set(exclude_ics_dict[category]))

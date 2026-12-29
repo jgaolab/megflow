@@ -151,6 +151,26 @@ FreeSurfer-format anatomy is written to the configured ``fs_subjects_dir``.
 In a corpus run without an explicit override this is normally under
 ``<output_dir>/smri/<dataset_name>/``; it is not a recording derivative.
 
+FreeSurfer (including the pseudo-MRI route) and DeepPrep share one physical
+``fsaverage/`` template per subjects directory. The bundled template uses
+about 482 MiB and remains readable on the host after the container exits.
+Existing, compatible template directories are reused.
+
+If an older output contains an ``fsaverage`` link to
+``/opt/freesurfer/subjects/fsaverage``, repair it without rerunning reconstruction.
+Use an image containing ``prepare_fsaverage.py`` and mount the **parent**
+directory containing both ``fsaverage`` and the individual subject folders:
+
+.. code-block:: bash
+
+   docker run --rm --user "$(id -u):$(id -g)" \
+     --mount type=bind,src=/absolute/path/to/subjects,dst=/smri \
+     --entrypoint python3 cplmeg/megflow:1.0.0 \
+     /program/megflow/prepare_fsaverage.py /smri
+
+Run this once per affected subjects directory, with write access and no
+active reconstruction. Custom links are not automatically replaced.
+
 Important Sidecar Files
 -----------------------
 

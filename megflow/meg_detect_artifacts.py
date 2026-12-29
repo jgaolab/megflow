@@ -36,6 +36,8 @@ from osl_ephys.preprocessing.osl_wrappers import detect_badchannels, detect_bads
 from mne.preprocessing import annotate_break,annotate_amplitude,annotate_muscle_zscore
 from mne.preprocessing import find_bad_channels_lof
 from tools.pyprep.find_noisy_channels import NoisyChannels
+from annotation_timing import save_bad_segments, sidecar_offset, standalone_annotations
+from detector_qc import DetectorFailure, DetectorQC, file_digest, read_json
 from utils import infer_artifact_vendor, set_random_seed, plot_snippets
 
 try:
@@ -274,152 +276,186 @@ def ensure_artifact_mask_heatmap(input_file, bad_channels_file, bad_segments_fil
         logger.error(f"Error generating artifact mask heatmap: {e}")
 
 
-def find_bad_channels(raw, config, *, return_sources=False, source_map=None):
-    """Detect bad channels using multiple methods."""
+def _psd_outliers(raw, options, qc):
+    multiplier = float(options.get("std_multiplier", 6))
+    if not np.isfinite(multiplier) or multiplier < 0:
+        raise ValueError("std_multiplier must be finite and non-negative")
+    # Use the same order for names, channel types and the actual PSD rows.
+    if not len(mne.pick_types(raw.info, meg=True, eeg=True, ref_meg=False,
+                              seeg=True, ecog=True, dbs=True, fnirs=True, csd=True)):
+        qc.skipped("channels.psd", "no usable data channels")
+        return []
+    spectrum = raw.compute_psd(exclude="bads")
+    data = spectrum.get_data(exclude=())
+    types = np.asarray(spectrum.get_channel_types())
+    if data.shape[0] != len(types):
+        raise ValueError("PSD channel metadata does not match the data rows")
+    outliers = []
+    for kind in sorted(set(types)):
+        key = f"channels.psd.{kind}"
+        indices = np.flatnonzero(types == kind)
+        if len(indices) < 2:
+            qc.skipped(key, "fewer than two usable channels")
+            continue
+        power = data[indices].mean(axis=1)
+        if not np.isfinite(power).all():
+            qc.failure(key, ValueError("Non-finite channel power"))
+            continue
+        spread = power.std()
+        if spread == 0:
+            qc.skipped(key, "zero variance")
+            continue
+        if multiplier >= np.sqrt(len(indices) - 1):
+            qc.skipped(key, "group too small to exceed configured population z-score")
+            continue
+        hits = indices[power > power.mean() + multiplier * spread]
+        outliers.extend(spectrum.ch_names[i] for i in hits)
+        qc.result(key, len(hits))
+    return outliers
+
+
+def _pyprep_channels(raw, settings, qc, sources):
+    detected = []
+    noisy = None
+    # Attribute names are the vendored PyPREP API, not the method names.
+    methods = {
+        "deviation": ("deviation", {"deviation": "deviation"}),
+        "snr": ("SNR", {"SNR": "SNR"}),
+        "nan_flat": ("nan_flat", {"nan": "NaN", "flat": "flat"}),
+        "hfnoise": ("hfnoise", {"hf_noise": "high-frequency noise"}),
+        "ransac": ("ransac", {"ransac": "RANSAC"}),
+        "correlation": ("correlation", {"correlation": "correlation", "dropout": "dropout"}),
+    }
+    for name, (method, fields) in methods.items():
+        key = "channels.pyprep." + name
+        if not settings.get(name):
+            qc.skipped(key)
+            continue
+        try:
+            if noisy is None:
+                noisy = NoisyChannels(raw, random_state=2025)
+            options = settings[name] if isinstance(settings[name], dict) else {}
+            getattr(noisy, "find_bad_by_" + method)(**options)
+            hits = []
+            for attr, label in fields.items():
+                names = list(getattr(noisy, "bad_by_" + attr))
+                hits.extend(names)
+                _record_bad_channel_sources(sources, names, "PyPREP " + label)
+            qc.result(key, len(set(hits)))
+            detected.extend(noisy.get_bads())
+        except Exception as exc:
+            noisy = None
+            qc.failure(key, exc)
+    return detected
+
+
+def find_bad_channels(raw, config, *, return_sources=False, source_map=None, qc=None):
+    """Detect bad channels without relying on MNE mutating raw.info."""
+    config = config or {}
+    qc = qc or DetectorQC(config.get("on_error", "warn"))
     bad_channels = []
     source_map = source_map if source_map is not None else {}
-    if not config:
-        return (bad_channels, source_map) if return_sources else bad_channels
+    bad_channels.extend(_pyprep_channels(raw, config.get("pyprep") or {}, qc, source_map))
 
-    # PyPrep methods | slow.
-    pyprep_config = config.get("pyprep", None)
-    if pyprep_config:
-        noisy_data = NoisyChannels(raw, random_state=2025)
+    def record(names, source):
+        if names:
+            bad_channels.extend(names)
+            _record_bad_channel_sources(source_map, names, source)
 
-        if pyprep_config.get('deviation',None):
-            noisy_data.find_bad_by_deviation(**pyprep_config['deviation'])
-            print("deviation",noisy_data.get_bads())
-            _record_bad_channel_sources(source_map, noisy_data.bad_by_deviation, "PyPREP deviation")
-        if pyprep_config.get('snr', None):
-            noisy_data.find_bad_by_SNR()
-            print("snr",noisy_data.get_bads())
-            _record_bad_channel_sources(source_map, noisy_data.bad_by_SNR, "PyPREP SNR")
-
-        if pyprep_config.get('nan_flat', None):
-            noisy_data.find_bad_by_nan_flat()
-            print("nan_flat",noisy_data.get_bads())
-            _record_bad_channel_sources(source_map, noisy_data.bad_by_nan, "PyPREP NaN")
-            _record_bad_channel_sources(source_map, noisy_data.bad_by_flat, "PyPREP flat")
-
-        if pyprep_config.get('hfnoise', None):
-            noisy_data.find_bad_by_hfnoise(**pyprep_config['hfnoise'])
-            print("hfnoise", noisy_data.get_bads())
-            _record_bad_channel_sources(source_map, noisy_data.bad_by_hf_noise, "PyPREP high-frequency noise")
-
-        ## very slow,and comment.
-        # find bad by ransac
-        if pyprep_config.get('ransac', None):
-            noisy_data.find_bad_by_ransac(**pyprep_config['ransac'])
-            print("ransac", noisy_data.get_bads())
-            _record_bad_channel_sources(source_map, noisy_data.bad_by_ransac, "PyPREP RANSAC")
-
-        # find bad by corr
-        if pyprep_config.get('correlation', None):
-            noisy_data.find_bad_by_correlation(**pyprep_config['correlation'])
-            print("correlation", noisy_data.get_bads())
-            _record_bad_channel_sources(source_map, noisy_data.bad_by_correlation, "PyPREP correlation")
-            _record_bad_channel_sources(source_map, noisy_data.bad_by_dropout, "PyPREP dropout")
-
-        bad_channels.extend(noisy_data.get_bads())
-        print("pyprep bad channels: ", bad_channels)
-
-
-    # PSD method
-    if config.get("psd", None):
-        std_multiplier = config["psd"].get("std_multiplier",6)
-        # Exclude pre-marked bads at selection time so names match PSD rows.
-        spectrum = raw.compute_psd(exclude="bads")
-        psd = spectrum.get_data()
-        ch_mean_psd = psd.mean(axis=1)
-        total_mean, total_std = ch_mean_psd.mean(), ch_mean_psd.std()
-        threshold = total_mean + std_multiplier * total_std
-        bad_psd_channels = [
-            spectrum.ch_names[i] for i in np.flatnonzero(ch_mean_psd > threshold)
-        ]
-        bad_channels.extend(bad_psd_channels)
-        _record_bad_channel_sources(source_map, bad_psd_channels, "PSD outlier")
-        print("psd bad channels:", bad_psd_channels)
-
-    # OSL methods
-    osl_config = config.get("osl", None)
-    if osl_config:
-        _raw = raw.copy()
-        _raw.info["bads"] = []
-        before = set(_raw.info["bads"])
-        detect_badchannels(_raw, picks='mag', **osl_config)
-        mag_bads = [ch for ch in _raw.info["bads"] if ch not in before]
-        _record_bad_channel_sources(source_map, mag_bads, "OSL bad-channel detector (mag)")
+    if isinstance(config.get("psd"), dict) or config.get("psd") is True:
         try:
-            before = set(_raw.info["bads"])
-            detect_badchannels(_raw, picks='grad', **osl_config)
-            grad_bads = [ch for ch in _raw.info["bads"] if ch not in before]
-            _record_bad_channel_sources(source_map, grad_bads, "OSL bad-channel detector (grad)")
-        except Exception as e:
-            logger.error(e)
-        bad_channels.extend(_raw.info["bads"])
-        logger.info(f'osl bad channels: {_raw.info["bads"]}')
+            options = {} if config["psd"] is True else config["psd"]
+            record(_psd_outliers(raw, options, qc), "PSD outlier")
+        except DetectorFailure:
+            raise
+        except Exception as exc:
+            qc.failure("channels.psd", exc)
+    else:
+        qc.skipped("channels.psd")
 
-    # MNE methods
-    mne_config = config.get("mne", None)
-    if mne_config:
-        try:
-            _raw = raw.copy()
-            _raw.info["bads"] = []
-            find_bad_channels_lof(_raw, **mne_config.get('find_bad_channels_lof',{}))
-            bad_channels.extend(_raw.info["bads"])
-            _record_bad_channel_sources(source_map, _raw.info["bads"], "MNE LOF bad-channel detector")
-            logger.info(f'mne bad channels: {_raw.info["bads"]}')
-        except Exception as e:
-            logger.error(e)
+    for kind in ("mag", "grad"):
+        key = f"channels.osl.{kind}"
+        if not config.get("osl"):
+            qc.skipped(key)
+            continue
+        if not len(mne.pick_types(raw.info, meg=kind, ref_meg=False, exclude="bads")):
+            qc.skipped(key, "no usable channels")
+            continue
+
+        def osl_channels():
+            # The wrapper mutates only info["bads"]; avoid copying the full recording.
+            before = list(raw.info["bads"])
+            try:
+                detect_badchannels(raw, picks=kind, **config["osl"])
+                return [ch for ch in raw.info["bads"] if ch not in before]
+            finally:
+                raw.info["bads"] = before
+
+        record(qc.run(key, osl_channels), f"OSL bad-channel detector ({kind})")
+
+    lof = (config.get("mne") or {}).get("find_bad_channels_lof")
+    if lof is True:
+        lof = {}
+    if lof is None or lof is False:
+        qc.skipped("channels.lof")
+    elif isinstance(lof, dict) and lof.get("picks") in ("mag", "grad", "eeg") and not len(
+            mne.pick_types(raw.info, meg=lof["picks"] if lof["picks"] != "eeg" else False,
+                           eeg=lof["picks"] == "eeg", ref_meg=False, exclude="bads")):
+        qc.skipped("channels.lof", "requested channel type absent")
+    else:
+        def lof_channels():
+            result = find_bad_channels_lof(raw, **lof)
+            return list(result[0] if isinstance(result, tuple) else result)
+
+        record(qc.run("channels.lof", lof_channels), "MNE LOF bad-channel detector")
     bad_channels = list(dict.fromkeys(bad_channels))
     return (bad_channels, source_map) if return_sources else bad_channels
 
 
-def find_bad_segments(raw, config):
-    """Detect bad segments using OSL and MNE."""
+def find_bad_segments(raw, config, *, qc=None):
+    """Only merge successful detector outputs, on one annotation time axis."""
     config = config or {}
-    existing_annots = raw.annotations.copy()
-    keep_existing = _config_bool(config.get("keep_existing_annotations"), False)
-    empty_annots = mne.Annotations([], [], [], orig_time=existing_annots.orig_time)
-    if keep_existing:
-        annots = existing_annots
-    else:
-        if len(existing_annots):
-            logger.info("Clearing %d existing raw annotations before bad-segment detection.", len(existing_annots))
-        annots = empty_annots
-    raw.set_annotations(empty_annots)
-
-    if not config:
-        raw.set_annotations(annots)
-        return raw
-    if config.get("osl",None):
-        segment_len = config["osl"].get("segment_len",1000)
+    qc = qc or DetectorQC(config.get("on_error", "warn"))
+    if not _config_bool(config.get("keep_existing_annotations"), False):
+        raw.set_annotations(None)
+    for kind in ("grad", "mag"):
+        key = f"segments.osl.{kind}"
+        if not config.get("osl"):
+            qc.skipped(key)
+            continue
+        if not len(mne.pick_types(raw.info, meg=kind, ref_meg=False, exclude="bads")):
+            qc.skipped(key, "no usable channels")
+            continue
+        before = standalone_annotations(raw)
         try:
-            raw_bad_segments = detect_badsegments(raw, picks='grad', segment_len=segment_len, detect_zeros=True)
-        except Exception as e:
-            logger.error(e)
-            raw_bad_segments = raw
+            opts = dict(config["osl"])
+            opts.setdefault("ref_meg", False)
+            detect_badsegments(raw, picks=kind, **opts)
+            qc.result(key, len(raw.annotations) - len(before))
+        except Exception as exc:
+            raw.set_annotations(before)
+            qc.failure(key, exc)
 
-        raw_bad_segments = detect_badsegments(raw_bad_segments, picks='mag', segment_len=segment_len, ref_meg=False, detect_zeros=True)
-        annots = raw_bad_segments.annotations + annots
-
-    mne_config = config.get("mne",None)
-    if mne_config:
+    mne_config = config.get("mne") or {}
+    for name, detector in (
+        ("annotate_muscle_zscore", annotate_muscle_zscore),
+        ("annotate_break", mne.preprocessing.annotate_break),
+        ("annotate_amplitude", annotate_amplitude),
+    ):
+        key = "segments.mne." + name
+        if not mne_config.get(name):
+            qc.skipped(key)
+            continue
         try:
-            if mne_config.get("annotate_muscle_zscore"):
-                annot_muscle, scores_muscle = annotate_muscle_zscore(raw,**mne_config.get("annotate_muscle_zscore"))
-                annots = annots + annot_muscle
-            if mne_config.get("annotate_break"):
-                logger.info(mne_config.get("annotate_break"))
-                annot_break = mne.preprocessing.annotate_break(raw=raw,**mne_config.get("annotate_break"))
-                annots = annots + annot_break
-            if mne_config.get("annotate_amplitude"):
-                annot_amplitude, _ = annotate_amplitude(raw,**mne_config.get("annotate_amplitude"))
-                annots = annots + annot_amplitude
-        except Exception as e:
-            logger.error(e)
-    raw.set_annotations(annots)
+            result = detector(raw, **mne_config[name])
+            extra = result[0] if isinstance(result, tuple) else result
+            if len(extra):
+                raw.set_annotations(_merge_annotations(standalone_annotations(raw), extra))
+            qc.result(key, len(extra))
+        except Exception as exc:
+            qc.failure(key, exc)
     return raw
+
 
 
 def _infer_deepreject_category(raw_path, requested):
@@ -783,7 +819,7 @@ def run_deepreject_detection(raw, input_path, config, output_dir):
             if int(is_bad) == 1
         ]
 
-        annotation_offset_sec = float(getattr(raw, "first_time", 0.0) or 0.0)
+        annotation_offset_sec = sidecar_offset(raw.first_time, raw.annotations.orig_time)
         annots = mne.Annotations(
             onset=[
                 float(start) + annotation_offset_sec
@@ -915,7 +951,16 @@ def main(args):
         runtime_cpus=runtime_cpus,
     )
 
-    if os.path.exists(output_bad_segments_file) and os.path.exists(output_bad_channels_file):
+    files = {"bad_channels": Path(output_bad_channels_file), "bad_segments": Path(output_bad_segments_file)}
+    qc_path = Path(args.output) / "artifact_qc.json"
+    qc = DetectorQC(config.get("on_error", "warn"), qc_path)
+    previous = read_json(qc_path)
+    generated = previous.get("generated_sha256", {})
+    # Unknown provenance (including pre-upgrade sidecars) is never permission to overwrite.
+    manual = [key for key, path in files.items()
+              if path.is_file() and file_digest(path) != generated.get(key)]
+    qc.metadata.update(generated_sha256=generated, preserved_manual=manual)
+    if not getattr(args, "refresh_existing", False) and all(p.is_file() for p in files.values()):
         logger.info(f"The file {output_bad_segments_file}/{output_bad_channels_file} already exists, and the data will not be overwritten.")
         ensure_artifact_mask_heatmap(
             input_file=args.input,
@@ -941,6 +986,7 @@ def main(args):
             config.get('find_bad_channels', {}),
             return_sources=True,
             source_map=bad_channel_sources,
+            qc=qc,
         )
         raw.info['bads'].extend(bad_channels)
         current_bad_channels = set(raw.info['bads'])
@@ -948,10 +994,14 @@ def main(args):
         logger.info(f"raw.info['bads']:{raw.info['bads']}")
 
         # Detect bad segments
-        raw = find_bad_segments(raw, config.get('find_bad_segments', {}))
+        if "bad_channels" in manual:
+            raw.info["bads"] = read_bad_channels_file(output_bad_channels_file)
+        raw = find_bad_segments(raw, config.get('find_bad_segments', {}), qc=qc)
 
         deep_config = config.get("deepreject") or {}
         if deep_config.get("enabled", False):
+            deep_policy = deep_config.get("on_error", "warn")
+            qc._strict(deep_policy)
             try:
                 deep_bad_channels, deep_annots, _ = run_deepreject_detection(
                     raw=raw,
@@ -960,19 +1010,24 @@ def main(args):
                     output_dir=args.output,
                 )
                 _record_bad_channel_sources(bad_channel_sources, deep_bad_channels, "DeepReject BadChnNet")
-                raw.info["bads"] = sorted(set(list(raw.info.get("bads", [])) + list(deep_bad_channels)))
-                raw.set_annotations(_merge_annotations(raw.annotations, deep_annots))
+                if len(deep_annots):
+                    raw.set_annotations(_merge_annotations(standalone_annotations(raw), deep_annots))
+                if "bad_channels" not in manual:
+                    raw.info["bads"] = sorted(set(raw.info["bads"]) | set(deep_bad_channels))
+                qc.result("deepreject", len(deep_bad_channels) + len(deep_annots))
             except Exception as exc:
-                on_error = str(deep_config.get("on_error", "warn")).strip().lower()
-                logger.exception("DeepReject detection failed: %s", exc)
-                if on_error in {"raise", "error", "fail"}:
-                    raise
+                qc.failure("deepreject", exc, policy=deep_policy)
+        else:
+            qc.skipped("deepreject")
 
         if not os.path.exists(f"{args.output}"):
             os.makedirs(f"{args.output}")
 
         # Save results
-        raw.annotations.save(output_bad_segments_file, overwrite=True)
+        if "bad_segments" in manual:
+            raw.set_annotations(mne.read_annotations(output_bad_segments_file))
+        else:
+            save_bad_segments(standalone_annotations(raw), output_bad_segments_file)
         logger.info(f"raw.annotations[bad segments]:{raw.annotations}")
 
         interpolated_bads = False
@@ -983,9 +1038,17 @@ def main(args):
             logger.info("Bad channels were interpolated and reset in raw.info['bads'].")
 
         bad_channels = list(raw.info['bads'])
-        with open(output_bad_channels_file, 'w') as f:
-            for bad_channel in bad_channels:
-                f.write(f"{bad_channel}\n")
+        if "bad_channels" not in manual:
+            with open(output_bad_channels_file, 'w') as f:
+                for bad_channel in bad_channels:
+                    f.write(f"{bad_channel}\n")
+        else:
+            bad_channels = read_bad_channels_file(output_bad_channels_file)
+            _record_bad_channel_sources(bad_channel_sources, bad_channels, "Preserved manual or legacy list")
+        for key, path in files.items():
+            if key not in manual:
+                generated[key] = file_digest(path)
+        qc.save()
         with open(output_bad_channel_description_file, "w", encoding="utf-8") as f:
             json.dump(
                 _bad_channel_description_payload(bad_channels, bad_channel_sources),
@@ -994,12 +1057,9 @@ def main(args):
                 indent=2,
             )
 
-        try:
-            if (args.annot and (raw.info['bads'] or raw.annotations)) or interpolated_bads:
-                logger.info(f"Adding artifact information into {args.input}")
-                raw.save(f"{args.input}", overwrite=True)
-        except Exception as e:
-            logger.error(f"Error overwriting:{args.input}...,\n {e}")
+        if (args.annot and (raw.info['bads'] or raw.annotations)) or interpolated_bads:
+            logger.info(f"Adding artifact information into {args.input}")
+            raw.save(f"{args.input}", overwrite=True)
 
         ensure_artifact_mask_heatmap(
             input_file=args.input,
@@ -1055,6 +1115,8 @@ if __name__ == "__main__":
     parser.add_argument("--input", required=True, help="Path to input MEG data file")
     parser.add_argument("--output", required=True, default='.', help="Output directory for results")
     parser.add_argument("--annot", action="store_true", help="Enable annotation saving with MEG raw data")
+    parser.add_argument("--refresh-existing", action="store_true",
+                        help="Refresh generated outputs only; preserve edited or untracked sidecars.")
     parser.add_argument('--config', type=str, default="{}", help='Path to the YAML configuration file')
 
     args = parser.parse_args()

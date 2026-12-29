@@ -370,12 +370,10 @@ def detect_maxfilt_zeros(raw):
             bad_inds = np.zeros(raw.n_times)
             for ii in range(len(starts)):
                 stop = starts[ii] + duration  # in samples
-                bad_inds[int(starts[ii]):int(stop)] = 1
+                bad_inds[max(0, int(starts[ii])):max(0, int(stop))] = 1
             return bad_inds.astype(bool)
-        except:
-            s = "detecting zeroed out data from maxfilter log file failed"
-            logger.warning(s)
-            return None
+        except Exception as exc:
+            raise ValueError(f"Invalid MaxFilter log {log_fname}: {exc}") from exc
     else:
         s = "No maxfilter logfile detected - detecting zeroed out data not possible"
         logger.info(s)
@@ -460,20 +458,19 @@ def detect_badsegments(
     else:
         raise NotImplementedError(f"picks={picks} not available.")
 
-    if mode is None:
-        if detect_zeros:
-            bdinds_maxfilt = detect_maxfilt_zeros(raw)
-        else:
-            bdinds_maxfilt = None
-        XX, XX_times = raw.get_data(picks=chinds, reject_by_annotation='omit', return_times=True)
-    elif mode == "diff":
-        bdinds_maxfilt = None
-        XX, XX_times = raw.get_data(picks=chinds, reject_by_annotation='omit', return_times=True)
-        XX = np.diff(XX, axis=1)
-        XX_times = XX_times[1:] # remove the first time point
-    elif mode == "maxfilter":
-        bdinds_maxfilt = detect_maxfilt_zeros(raw)
-        XX, XX_times = raw.get_data(picks=chinds, reject_by_annotation='omit', return_times=True)
+    if mode not in (None, "diff", "maxfilter"):
+        raise ValueError(f"Unsupported bad segment mode: {mode}")
+    sfreq = raw.info["sfreq"]
+    bdinds_maxfilt = detect_maxfilt_zeros(raw) if (
+        mode == "maxfilter" or (mode is None and detect_zeros)
+    ) else None
+    if mode != "maxfilter":
+        XX, times = raw.get_data(picks=chinds, reject_by_annotation="omit", return_times=True)
+        # MNE times are recording-relative, including gaps from omitted BADs.
+        samples = raw.time_as_index(times, use_rounding=True)
+        if mode == "diff":
+            XX = np.diff(XX, axis=1)
+            samples = samples[1:]
 
     allowed_metrics = ["std", "var", "kurtosis"]
     if metric not in allowed_metrics:
@@ -487,55 +484,37 @@ def detect_badsegments(
             return stats.kurtosis(inputs, axis=None)
         metric_func = kurtosis
     
-    if mode == "maxfilter":
-        bad_indices = [bdinds_maxfilt]
-    else:
-        bdinds = detect_artefacts(
-            XX,
-            axis=1,
-            reject_mode="segments",
-            metric_func=metric_func,
-            segment_len=segment_len,
-            ret_mode="bad_inds",
-            gesd_args=gesd_args,
-            channel_wise = channel_wise,
-            channel_axis = channel_axis,
-            channel_threshold = channel_threshold,
+    masks = []
+    if mode != "maxfilter" and samples.size:
+        detected = detect_artefacts(
+            XX, axis=1, reject_mode="segments", metric_func=metric_func,
+            segment_len=segment_len, ret_mode="bad_inds", gesd_args=gesd_args,
+            channel_wise=channel_wise, channel_axis=channel_axis,
+            channel_threshold=channel_threshold,
         )
-        bad_indices = [bdinds, bdinds_maxfilt]
+        masks.append((detected, samples, f"bad_segment_{picks}"))
+    if bdinds_maxfilt is not None:
+        # MaxFilter logs always describe the original, uncompressed recording.
+        # MNE ignores annotations not beginning with "bad" when rejecting samples.
+        masks.append((bdinds_maxfilt, None, f"bad_maxfilter_segment_{picks}"))
 
-    for count, bdinds in enumerate(bad_indices):
-        if bdinds is None:
+    for mask, mapping, label in masks:
+        mask = np.asarray(mask, dtype=bool)
+        expected = raw.n_times if mapping is None else len(mapping)
+        if mask.shape != (expected,):
+            raise ValueError(f"{label}: expected mask length {expected}, got {mask.shape}")
+        hits = np.flatnonzero(mask) if mapping is None else mapping[mask]
+        if not hits.size:
             continue
-        if count==1:
-            descp1 = count * 'maxfilter_' # when count==0, should be ''
-            descp2 = ' (maxfilter)'
-        else:
-            descp1 = ''
-            descp2 = ''
-        onsets = np.where(np.diff(bdinds.astype(float)) == 1)[0]
-
-        if bdinds[0]:
-            onsets = np.r_[0, onsets]
-        offsets = np.where(np.diff(bdinds.astype(float)) == -1)[0]
-
-        if bdinds[-1]:
-            offsets = np.r_[offsets, len(bdinds) - 1]
-        assert len(onsets) == len(offsets)
-        descriptions = np.repeat("{0}bad_segment_{1}".format(descp1, picks), len(onsets))
-        logger.info("Found {0} bad segments".format(len(onsets)))
-
-        onsets_secs = raw.first_samp/raw.info["sfreq"] + XX_times[onsets.astype(int)]
-        offsets_secs = raw.first_samp/raw.info["sfreq"] + XX_times[offsets.astype(int)]
-        durations_secs = offsets_secs - onsets_secs
-
-        raw.annotations.append(onsets_secs, durations_secs, descriptions)
-
-        mod_dur = durations_secs.sum()
-        full_dur = raw.n_times / raw.info["sfreq"]
-        pc = (mod_dur / full_dur) * 100
-        s = "Modality {0}{1} - {2:02f}/{3} seconds rejected     ({4:02f}%)"
-        logger.info(s.format("picks", descp2, mod_dur, full_dur, pc))
+        # Split on real gaps, not just False entries in the compressed mask.
+        splits = np.flatnonzero(np.diff(hits) != 1)
+        starts = hits[np.r_[0, splits + 1]]
+        stops = hits[np.r_[splits, len(hits) - 1]] + 1
+        raw.annotations.append(
+            raw.first_time + starts / sfreq, (stops - starts) / sfreq,
+            np.repeat(label, len(starts)),
+        )
+        logger.info("%s: %d segments, %d/%d samples", label, len(starts), hits.size, raw.n_times)
 
     return raw
 

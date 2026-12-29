@@ -6,6 +6,8 @@ import argparse
 from mne.preprocessing import read_ica
 import matplotlib.pyplot as plt
 from utils import load_bad_chn_seg
+from detector_qc import check_fit, read_json
+from pathlib import Path
 
 def load_exclude_components(exclude_file):
     """
@@ -22,6 +24,12 @@ def load_exclude_components(exclude_file):
     return exclude
 
 def apply_ica(raw_file, ica_file, exclude_file, output_file, output_dir, fname_bad_channels, fname_bad_segments):
+    check_fit(ica_file, fname_bad_channels, fname_bad_segments)
+    if read_json(Path(exclude_file).parent / "ica_label_qc.json").get("aborted"):
+        raise RuntimeError("ICA classification aborted. Rerun classification before applying ICA.")
+    scores = read_json(Path(exclude_file).parent / "ecg_eog_scores.json")
+    if scores.get("marked_components", {}).get("review_required"):
+        raise RuntimeError("ICA basis changed; review and save the preserved manual selection before applying ICA.")
     # Load raw data
     raw = mne.io.read_raw_fif(raw_file, preload=True)
     raw = load_bad_chn_seg(raw, fname_bad_channels, fname_bad_segments)
@@ -45,20 +53,12 @@ def apply_ica(raw_file, ica_file, exclude_file, output_file, output_dir, fname_b
     # Generate quality assurance plots
     os.makedirs(output_dir, exist_ok=True)
 
-    # Plot and save ICA overlay (magnetometers)
-    fig_mag = ica.plot_overlay(raw, exclude=exclude, picks='mag', show=False)
-    fig_mag.set_size_inches(12, 8)
-    fig_mag.savefig(os.path.join(output_dir, "ica_overlay_mag.png"), dpi=150)
-    plt.close(fig_mag)
-
-    try:
-        # Plot and save ICA overlay (gradiometers)
-        fig_grad = ica.plot_overlay(raw, exclude=exclude, picks='grad', show=False)
-        fig_grad.set_size_inches(12, 8)
-        fig_grad.savefig(os.path.join(output_dir, "ica_overlay_grad.png"), dpi=150)
-        plt.close(fig_grad)
-    except ValueError as e:
-        print("picks ('grad') could not be used.")
+    for kind in ("mag", "grad"):
+        if len(mne.pick_types(raw.info, meg=kind, ref_meg=False, exclude="bads")):
+            fig = ica.plot_overlay(raw, exclude=exclude, picks=kind, show=False)
+            fig.set_size_inches(12, 8)
+            fig.savefig(os.path.join(output_dir, f"ica_overlay_{kind}.png"), dpi=150)
+            plt.close(fig)
 
     # Plot and save PSD before cleaning
     fig_psd_before = raw.compute_psd(picks='meg').plot(show=False)

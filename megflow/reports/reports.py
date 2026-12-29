@@ -1,10 +1,16 @@
 # !/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import os
+import sys
 from pathlib import Path
 import streamlit as st
 
 from report_layout import infer_report_scope
+
+# Streamlit adds the reports directory, but not its shared MEGFlow utilities.
+megflow_dir = str(Path(__file__).resolve().parents[1])
+if megflow_dir not in sys.path:
+    sys.path.append(megflow_dir)
 
 st.set_page_config(page_title="MEGFlow Reports", layout="wide", page_icon="_static/favicon.png",)
 

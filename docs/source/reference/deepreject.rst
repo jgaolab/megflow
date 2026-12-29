@@ -492,6 +492,14 @@ of the model input, after any internal resampling.
   ``artifact_unscored_tail_sec`` is the remaining duration. Compare covered
   windows with ``bad_intervals`` for the final BadSegNet decision.
 
+To compare a DeepReject interval with ``*_bad_segments.txt``, add
+``annotation_onset_offset_sec`` to its onset. This is zero without
+``orig_time`` and ``raw.first_time`` with a measurement date. Load the TXT
+with ``raw.set_annotations(mne.read_annotations(path))`` without adding an
+offset yourself. If an older run shifted undated annotations on a recording
+with nonzero ``first_samp``, rerun detection in a fresh output directory.
+Existing bad-segment files are reused, not automatically corrected.
+
 Older summaries without window scores cannot identify why an interval grew.
 For the bundled 2-second model, if BadSegNet ran (nonempty ``artifact_folds``),
 multiply ``artifact_window_count`` by 2 seconds to estimate coverage. The

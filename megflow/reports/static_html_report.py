@@ -4350,6 +4350,9 @@ def collect_subject_data(
         summary["files"].append({"label": "Bad segments", "path": rel})
         try:
             annotations = mne.read_annotations(str(bad_segments_file))
+            # The overview waveform and mask use Raw time, not relative TXT time.
+            if annotations.orig_time is None:
+                annotations.onset += float(raw_info.get("first_time") or 0.0)
             artifact_data["bad_segments"] = int(len(annotations))
             artifact_data["bad_duration_sec"] = float(sum(annotations.duration))
             artifact_data["bad_segment_rows"] = [
@@ -4372,7 +4375,9 @@ def collect_subject_data(
         except Exception as exc:
             artifact_data["error"] = str(exc)
 
-    if deepreject_summary_file.is_file():
+    artifact_data["qc"] = safe_json(artifact_dir / "artifact_qc.json")
+    deep_status = artifact_data["qc"].get("detectors", {}).get("deepreject", {}).get("status")
+    if deepreject_summary_file.is_file() and deep_status not in ("failed", "skipped"):
         rel = copy_asset(deepreject_summary_file, output_root, subject_slug, "artifacts")
         artifact_data["deepreject_summary_rel"] = rel
         artifact_data["deepreject"] = safe_json(deepreject_summary_file)
@@ -4484,6 +4489,8 @@ def collect_subject_data(
     }
     marked_file = ica_dir / "marked_components.txt"
     scores_file = ica_dir / "ecg_eog_scores.json"
+    ica_data["fit"] = safe_json(ica_dir / "ica_fit.json")
+    ica_data["qc"] = safe_json(ica_dir / "ica_label_qc.json")
     ica_results_dir = ica_dir / "ica_results"
     if marked_file.exists():
         marked_components = []
@@ -4499,6 +4506,7 @@ def collect_subject_data(
 
     if scores_file.exists():
         scores = safe_json(scores_file)
+        ica_data["review_required"] = scores.get("marked_components", {}).get("review_required", False)
         category_switches = scores.get("category_switches")
         if isinstance(category_switches, dict):
             for category in ("ecg", "eog", "outlier"):
@@ -4715,6 +4723,19 @@ def collect_subject_data(
                 "message": f"Task failed or was ignored (exit {exit_value}): {message}",
             }
         )
+
+    for label, block in (("Artifacts", artifact_data["qc"]), ("ICA labeling", ica_data["qc"]),
+                         ("ICA fit", ica_data["fit"])):
+        if block.get("status") in ("failed", "partial_failure", "pending"):
+            severity = "danger" if block.get("aborted") or block["status"] != "partial_failure" else "warn"
+            alarms.append({"category": label, "severity": severity,
+                           "message": f"{label}: {block['status']}. Review detector and fit details."})
+    if ica_data.get("review_required"):
+        alarms.append({"category": "ICA", "severity": "danger",
+                       "message": "ICA basis changed: review preserved manual components before cleaning."})
+    if artifact_data["qc"].get("preserved_manual"):
+        alarms.append({"category": "Artifacts", "severity": "warn",
+                       "message": "Manual or legacy artifact lists preserved; detector results may differ."})
 
     qc_score = quality_score_data.get("score_0_100")
     qc_alarm_threshold = thresholds.get("megqc_alarm_score", DEFAULT_THRESHOLDS["megqc_alarm_score"])
@@ -5480,6 +5501,22 @@ def render_task_details_block(task_details: list[dict[str, Any]], prefix: str = 
     )
 
 
+def render_detector_qc(title, payload):
+    if not payload:
+        return ""
+    rows = []
+    for key, row in payload.get("detectors", {}).items():
+        detail = row.get("error", row.get("reason", row.get("count", "")))
+        rows.append(f"<li>{html_text(key)}: {html_text(row['status'])} — {html_text(detail)}</li>")
+    for attempt in payload.get("attempts", []):
+        reason = attempt.get("error") or "; ".join(attempt.get("warnings", []))
+        rows.append(f"<li>{html_text(attempt['algorithm'])}: {html_text(attempt.get('n_iter'))} iterations; "
+                    f"converged: {html_text(attempt['converged'])} {html_text(reason)}</li>")
+    status = html_text(payload.get("status"))
+    return (f'<details class="info-note"><summary>{html_text(title)}: {status}</summary>'
+            f'<ul>{"".join(rows)}</ul></details>')
+
+
 def build_subject_html(summary: dict[str, Any], output_root: Path) -> None:
     subject = summary["subject"]
     status_html = render_status_pill(summary["status"])
@@ -5686,6 +5723,7 @@ def build_subject_html(summary: dict[str, Any], output_root: Path) -> None:
       <h2>Artifact Review</h2>
       <div class="two-col">
         <div class="panel">
+          {render_detector_qc("Artifact detectors", summary["artifacts"].get("qc"))}
           {render_artifact_gallery(summary['artifacts']['assets'], prefix="../")}
         </div>
         <div class="panel">
@@ -5709,6 +5747,8 @@ def build_subject_html(summary: dict[str, Any], output_root: Path) -> None:
 
     <div class="section">
       <h2>ICA Review</h2>
+      {render_detector_qc("ICA fit", summary["ica"].get("fit"))}
+      {render_detector_qc("ICA labeling", summary["ica"].get("qc"))}
       <div class="two-col">
         <div class="panel">
           <div class="info-note" style="margin-top:0; margin-bottom:12px">Detected abnormal ICA components are shown first and highlighted as components marked for exclusion. Unmarked components are retained as reference views.</div>

@@ -5,6 +5,7 @@ import streamlit as st
 import mne
 import time
 import pandas as pd
+from annotation_timing import save_bad_segments, sidecar_offset, standalone_annotations
 from reports.utils import in_docker, merge_and_deduplicate_annotations,filter_files_by_keyword
 from pathlib import Path
 from datetime import timedelta
@@ -82,7 +83,6 @@ DATA_DIR = os.path.join(report_root_dir, "preprocessed")
 @st.cache_data
 def filter_data(_raw, freqrange):
     raw_filtered = _raw.copy().filter(*freqrange, n_jobs=8)
-    raw_filtered.set_annotations(_raw.annotations)
     raw_filtered.info['bads'] = _raw.info['bads']
     return raw_filtered
 
@@ -94,19 +94,16 @@ def plot_psd(_raw, freqrange):
 
 
 def load_bad_segments(bad_segments_file, origin_raw):
-    """Load bad segments from file and return onset list"""
-    bad_segments = []
-    if os.path.exists(bad_segments_file):
-        annotations = mne.read_annotations(bad_segments_file)
-        old_annot = origin_raw.annotations
-        if old_annot != annotations:
-            annotations = merge_and_deduplicate_annotations(
-                annotations,
-                old_annot,
-                orig_time=origin_raw.annotations.orig_time
-            )
-        bad_segments = annotations.onset.tolist()
-    return bad_segments
+    """Merge on the standalone annotation axis before attaching to the Raw."""
+    if not os.path.exists(bad_segments_file):
+        return None
+    annotations = mne.read_annotations(bad_segments_file)
+    existing = standalone_annotations(origin_raw)
+    if len(existing) and existing != annotations:
+        annotations = merge_and_deduplicate_annotations(
+            annotations, existing, orig_time=existing.orig_time
+        )
+    return annotations
 
 
 
@@ -209,7 +206,9 @@ else:
             subject_id_dir = Path(selected_file).parent.name
             artifact_dir = Path(selected_file).parent.parent / "artifact_report" / subject_id_dir
             bad_segments_file = artifact_dir / f"{subject_id_dir}_preproc-raw_bad_segments.txt"
-            bad_segments = load_bad_segments(bad_segments_file, origin_raw)
+            annotations = load_bad_segments(bad_segments_file, origin_raw)
+            annotation_offset = sidecar_offset(first_time, origin_raw.annotations.orig_time)
+            bad_segments = [] if annotations is None else (annotations.onset - annotation_offset).tolist()
 
             # Initialize navigation mode
             if 'navigation_mode' not in st.session_state:
@@ -306,8 +305,7 @@ else:
                         f"{st.session_state.current_bad_index + 1} / {len(bad_segments)}"
                     )
                 with col2:
-                    # 显示相对时间（去掉 first_time）
-                    relative_onset = bad_segments[st.session_state.current_bad_index] - first_time
+                    relative_onset = bad_segments[st.session_state.current_bad_index]
                     st.metric(
                         "Onset Time",
                         f"{relative_onset:.2f}s"
@@ -330,8 +328,7 @@ else:
                             st.rerun()
 
                 # Use artifact time
-                current_segment_onset = bad_segments[st.session_state.current_bad_index]
-                start_time = current_segment_onset - first_time
+                start_time = bad_segments[st.session_state.current_bad_index]
 
     # ========== MAIN CONTENT ==========
     if selected_file:
@@ -354,17 +351,8 @@ else:
             raw.info["bads"].extend(bad_channels)
 
         # Load bad segments
-        annotations = None
-        if os.path.exists(bad_segments_file):
-            annotations = mne.read_annotations(bad_segments_file)
-            old_annot = origin_raw.annotations
-            if old_annot != annotations:
-                annotations = merge_and_deduplicate_annotations(
-                    annotations,
-                    old_annot,
-                    orig_time=origin_raw.annotations.orig_time
-                )
-                raw.set_annotations(annotations)
+        if annotations is not None:
+            raw.set_annotations(annotations)
 
         # ========== POWER SPECTRAL DENSITY ==========
         st.markdown("### 📊 Power Spectral Density (PSD)")
@@ -467,8 +455,7 @@ else:
                 )
                 bad_seg_df_edited.dropna(inplace=True)
 
-                # 转换回绝对时间用于保存
-                bad_seg_df_edited['onset'] = bad_seg_df_edited['onset (relative)'] + first_time
+                bad_seg_df_edited['onset'] = bad_seg_df_edited['onset (relative)'] + annotation_offset
 
                 bad_seg_anat = mne.Annotations(
                     onset=bad_seg_df_edited['onset'].tolist(),
@@ -480,7 +467,7 @@ else:
             # 更新提示信息
             st.info(
                 f"💡 **Tip:** The 'Onset' shown above matches the waveform time (0-based). "
-                f"Actual stored value = Displayed value + {first_time:.3f}s | "
+                f"Actual stored value = Displayed value + {annotation_offset:.3f}s | "
                 f"Click outside the cell after editing to ensure changes are captured"
             )
 
@@ -545,7 +532,7 @@ else:
                     st.session_state.bad_channels = bad_ch_df
 
                     # Save files
-                    bad_seg_anat.save(bad_segments_file, overwrite=True)
+                    save_bad_segments(bad_seg_anat, bad_segments_file)
                     bad_ch_df.to_csv(bad_channels_file, header=False, index=False, sep='\n')
 
                     # Update raw data
@@ -569,10 +556,10 @@ else:
                     st.divider()
                     st.markdown("**Time Conversion:**")
                     st.markdown(f"- Display time (relative): 0-based")
-                    st.markdown(f"- Stored time (absolute): Display time + {first_time:.3f}s")
+                    st.markdown(f"- Stored time: Display time + {annotation_offset:.3f}s")
                     if len(bad_seg_anat) > 0:
                         st.markdown(
-                            f"- Example: Display `{bad_seg_anat[0]['onset'] - first_time:.3f}s` → Stored `{bad_seg_anat[0]['onset']:.3f}s`")
+                            f"- Example: Display `{bad_seg_anat[0]['onset'] - annotation_offset:.3f}s` → Stored `{bad_seg_anat[0]['onset']:.3f}s`")
 
                 time.sleep(1)
                 st.rerun()
