@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_arm64:
+        description: Run the macOS installer tests on Apple Silicon instead of Intel
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -83,7 +88,8 @@ jobs:
 
   macos-installer:
     name: macOS installer contracts
-    runs-on: macos-latest
+    # Keep native macOS checks off the capacity-constrained ARM64 pool by default.
+    runs-on: ${{ inputs.macos_arm64 && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6

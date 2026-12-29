@@ -737,7 +737,15 @@ trace.enabled = false
         self.assertIn("test_install_scripts.InstallerMetadataContractTests", linux_job)
         self.assertIn("test_install_scripts.LinuxInstallerContractTests", linux_job)
 
-        self.assertIn("runs-on: macos-latest", macos_job)
+        self.assertIn(
+            "runs-on: ${{ inputs.macos_arm64 && 'macos-26' || 'macos-26-intel' }}",
+            macos_job,
+        )
+        dispatch = workflow.split("workflow_dispatch:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("macos_arm64:", dispatch)
+        self.assertIn("type: boolean", dispatch)
+        self.assertIn("default: false", dispatch)
+        self.assertNotIn("continue-on-error", macos_job)
         self.assertIn("test_install_scripts.MacOSInstallerContractTests", macos_job)
 
         self.assertIn("runs-on: windows-latest", windows_job)
