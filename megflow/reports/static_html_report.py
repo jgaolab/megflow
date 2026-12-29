@@ -3108,8 +3108,17 @@ def read_raw_info(raw_file: Path) -> dict[str, Any]:
         sfreq = float(raw.info["sfreq"])
         n_channels = int(len(raw.ch_names))
         duration = float(raw.n_times / sfreq) if sfreq else None
+        model_id = None
+        for line in (raw.info.get("description") or "").splitlines():
+            if line.startswith("MEGFlow-OPM-v1:"):
+                try:
+                    model_id = json.loads(line.split(":", 1)[1]).get("id")
+                except (ValueError, AttributeError):
+                    pass
+                break
         return {
             "raw_file": str(raw_file),
+            **({"opm_id": model_id} if model_id else {}),
             "sfreq": sfreq,
             "n_channels": n_channels,
             "duration_sec": duration,
@@ -4299,6 +4308,19 @@ def collect_subject_data(
         "failed_steps": {},
     }
     summary["quality_score"] = quality_score_data
+    if raw_files and raw_info.get("opm_id"):
+        qc_file = raw_files[0].with_name(raw_files[0].name.removesuffix("_preproc-raw.fif") + "_opm_qc.json")
+        try:
+            opm = safe_json(qc_file)
+        except (OSError, ValueError):
+            opm = {}
+        if isinstance(opm, dict) and opm.get("id") == raw_info["opm_id"]:
+            summary["opm"] = {key: opm[key] for key in (
+                "method", "coil_model", "rank", "parameters", "requested_li") if key in opm}
+            summary["opm"]["good_channel_count"] = opm.get(
+                "good_channel_count", len(opm.get("good_ch_names", [])))
+            rel = copy_asset(qc_file, output_root, subject_slug, "opm")
+            summary["files"].append({"label": "OPM denoising QC", "path": rel})
     summary["steps"]["quality_score"] = quality_score_data["exists"]
     for label, rel_path in quality_score_data.get("files", {}).items():
         summary["files"].append({"label": f"Quality score {label.replace('_', ' ')}", "path": rel_path})
@@ -5501,6 +5523,31 @@ def render_task_details_block(task_details: list[dict[str, Any]], prefix: str = 
     )
 
 
+def render_opm_qc(opm):
+    if not opm:
+        return ""
+    method = str(opm.get("method", "")).upper()
+    params = opm.get("parameters") or {}
+    coil = opm.get("coil_model") or {}
+    if method == "AMM":
+        order = f"li={params.get('li')}, le={params.get('le')}"
+        if opm.get("requested_li") == "auto":
+            order += " (li: auto)"
+    else:
+        order = f"order={params.get('order')}"
+    types = ", ".join(map(str, coil.get("effective", []))) or "Not recorded"
+    if coil.get("corrected"):
+        original = ", ".join(map(str, coil["original"]))
+        types = f"{original} → {types} (point magnetometer approximation)"
+    rows = [("Method", method), ("Coil model", types), ("Orders", order),
+            ("Good channels", opm.get("good_channel_count")), ("Spatial rank", opm.get("rank"))]
+    metrics = "".join(
+        f'<div class="metric-box"><div class="k">{key}</div><div class="v">{html_text(value)}</div></div>'
+        for key, value in rows)
+    return ('<div class="section"><h2>OPM denoising</h2><div class="panel">'
+            f'<div class="metric-list">{metrics}</div></div></div>')
+
+
 def render_detector_qc(title, payload):
     if not payload:
         return ""
@@ -5673,6 +5720,8 @@ def build_subject_html(summary: dict[str, Any], output_root: Path) -> None:
         </div>
       </div>
     </div>
+
+    {render_opm_qc(summary.get("opm"))}
 
     <div class="section">
       <h2>{html_text(NMDQ_FULL_NAME)}</h2>

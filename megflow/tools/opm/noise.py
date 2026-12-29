@@ -6,6 +6,7 @@ import numpy as np
 
 from epochs_preproc import prepare_analysis_raw
 from .model import marker
+from .sensors import resolve_coils
 from .source import _check_sensors
 from .stage import _filter, _number
 
@@ -36,6 +37,8 @@ def _align_room(raw, model):
     if bad or missing:
         raise ValueError(f"OPM empty room requires all fitted inputs: missing={sorted(missing)}, "
                          f"bad={sorted(bad)}. Refit with a common good basis or use epochs.")
+    indices = mne.pick_channels(raw.ch_names, names, ordered=True)
+    coil_model = resolve_coils(raw, indices)
     _check_sensors(raw.info, model.info, set(names), check_head=False)
     raw.pick(names)
     qc = model.fitted["qc"]
@@ -51,7 +54,7 @@ def _align_room(raw, model):
         _filter(raw, picks, lo, None)
     if upper > hi + 1e-6:
         _filter(raw, picks, None, hi)
-    return picks
+    return picks, coil_model
 
 
 def _apply_room_ica(raw, settings):
@@ -73,10 +76,10 @@ def prepare_empty_room(path, model, target, config):
         raise ValueError("OPM raw covariance requires an independent physical empty-room FIF.")
     settings = config.get("opm_empty_room", {})
     raw = mne.io.read_raw_fif(path, preload=False)
-    picks = _align_room(raw, model)
+    picks, coil_model = _align_room(raw, model)
     qc = model.fitted["qc"]
     stats = dict(recording=Path(path).name, physical_channels=len(picks),
-                 input_sfreq=float(raw.info["sfreq"]))
+                 input_sfreq=float(raw.info["sfreq"]), coil_model=coil_model)
     if qc["method"] == "amm":
         from .amm import apply_amm_windows
 

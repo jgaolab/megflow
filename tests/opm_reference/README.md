@@ -30,7 +30,12 @@ printed JSON lines together. No participant data or SPM sources are bundled.
 
 For every geometry the test runs both `corrLim=1` (spatial) and `0.98`
 (spatial + CCA), with `li=9`, `le=2`, 10 s windows, 250 Hz and no rank
-reduction. The MATLAB harness runs the **unmodified** function on an SPM
+reduction on the original X/Y/Z and optional demo cases. Two additional
+synthetic cases use the same 80-channel geometry before and after excluding
+nine sensors. Python uses `li="auto"`; MATLAB independently uses fixed
+`li=7` (80 good channels) and `li=6` (71 good channels), both with `le=2`.
+The comparison checks the selected order as well as the numerical results.
+The MATLAB harness runs the **unmodified** function on an SPM
 M/EEG object. It then uses a temporary instrumented copy of that same
 function to capture the chosen axis, rotated positions and directions,
 center, radii, external projector, window bounds and number of removed

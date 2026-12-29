@@ -8,12 +8,10 @@ from mne.io.constants import FIFF
 
 from .bad_channels import detect_pre_bads
 from .geometry import validate_geometry
+from .sensors import resolve_coils
 
 logger = logging.getLogger(__name__)
 _DEFAULTS = {"hfc": {"order": 1}, "amm": {"li": 9, "le": 2, "window": 10., "corr_lim": .98}}
-_COILS = {FIFF.FIFFV_COIL_POINT_MAGNETOMETER, FIFF.FIFFV_COIL_QUSPIN_ZFOPM_MAG,
-          FIFF.FIFFV_COIL_QUSPIN_ZFOPM_MAG2, FIFF.FIFFV_COIL_FIELDLINE_OPM_MAG_GEN1,
-          FIFF.FIFFV_COIL_KERNEL_OPM_MAG_GEN1}
 
 
 def check_recipe(steps):
@@ -44,6 +42,8 @@ def _parameters(options):
     _keys(options, {*params, "method", "pre_filter", "bad_channels", "picks"}, method)
     params.update({k: options[k] for k in params if k in options})
     for name, value in params.items():
+        if name == "li" and value == "auto":
+            continue
         if not _number(value) or value <= 0:
             raise ValueError(f"Expected a finite positive {name}.")
         if name in ("li", "le", "order") and type(value) is not int:
@@ -72,15 +72,15 @@ def _sensors(raw, names):
         raise ValueError("No OPM magnetometers selected.")
     sensors = [raw.info["chs"][i] for i in picks]
     coils = {ch["coil_type"] for ch in sensors}
-    if not coils <= _COILS or (names is None and len(coils) > 1):
-        raise ValueError("Expected OPM point sensors; for mixed arrays set explicit OPM picks.")
+    if names is None and len(coils) > 1:
+        raise ValueError("For mixed arrays set explicit OPM picks.")
     frames = {ch["coord_frame"] for ch in sensors}
     if len(frames) != 1 or not frames <= {FIFF.FIFFV_COORD_DEVICE, FIFF.FIFFV_COORD_HEAD}:
         raise ValueError("OPM sensors must all share a device or head coordinate frame.")
     selected = {raw.ch_names[i] for i in picks}
     if any(selected.intersection(p["data"]["col_names"]) for p in raw.info["projs"]):
         raise ValueError("OPM requires unprojected sensors; remove overlapping SSP/Maxwell steps.")
-    return picks
+    return picks, resolve_coils(raw, picks)
 
 
 def _filter(raw, picks, lo, hi):
@@ -94,7 +94,7 @@ def _filter(raw, picks, lo, hi):
 def prepare(raw, options):
     """Filter each magnetometer independently. Only good ones enter the model."""
     params = _parameters(options)
-    picks = _sensors(raw, options.get("picks"))
+    picks, coil_model = _sensors(raw, options.get("picks"))
     sfreq = raw.info["sfreq"]
     pre = options.get("pre_filter", {})
     lo, hi = pre.get("l_freq", .1), pre.get("h_freq", 100.)
@@ -122,6 +122,7 @@ def prepare(raw, options):
         _filter(raw, picks, None, hi)
     return good, dict(method=options["method"], parameters=params, pre_filter=dict(l_freq=lo, h_freq=hi),
                       effective_band_hz=effective, bad_channels=report, sfreq=sfreq,
+                      coil_model=coil_model, good_channel_count=len(good),
                       first_samp=int(raw.first_samp), n_times=int(raw.n_times),
                       coord_frame=int(raw.info["chs"][good[0]]["coord_frame"]))
 
@@ -137,6 +138,10 @@ def make_stage(result):
             else:
                 from .amm import apply_amm as denoise
             raw, model = denoise(raw, good, **qc["parameters"])
+            if qc["method"] == "amm":
+                qc["requested_li"] = qc["parameters"]["li"]
+                qc["parameters"]["li"] = model["li"]
+                qc["rejected_orders"] = model.pop("rejected_orders")
             from .model import attach_model
             result.update(attach_model(raw, good, qc, model))
             dataset["raw"] = raw

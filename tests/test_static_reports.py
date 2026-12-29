@@ -12,7 +12,8 @@ from PIL import Image
 
 REPORTS_DIR = Path(__file__).resolve().parents[1] / "megflow" / "reports"
 if str(REPORTS_DIR) not in sys.path:
-    sys.path.insert(0, str(REPORTS_DIR))
+    # Do not let reports/tools shadow megflow/tools.opm in combined suites.
+    sys.path.append(str(REPORTS_DIR))
 
 import corpus_static_html_report as corpus_report
 import report_layout
@@ -902,6 +903,36 @@ class StaticQualityScoreTests(unittest.TestCase):
 
 
 class StaticArtifactOverviewTests(unittest.TestCase):
+    def test_opm_panel_matches_fif_and_reports_effective_parameters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subject = root / "preprocessed" / "fixture"
+            subject.mkdir(parents=True)
+            path = subject / "fixture_preproc-raw.fif"
+            info = mne.create_info(["M1"], 100., "mag")
+            info["description"] = 'MEGFlow-OPM-v1:{"id":"one","excluded":[]}'
+            raw = mne.io.RawArray(np.zeros((1, 100)), info, verbose=False)
+            raw.save(path, verbose=False)
+            output = root / "report"
+            qc = dict(id="one", method="amm", good_channel_count=80, rank=63,
+                      requested_li="auto", parameters=dict(li=7, le=2),
+                      coil_model=dict(original=[3024], effective=[2000], corrected=True))
+            sidecar = subject / "fixture_opm_qc.json"
+            sidecar.write_text(json.dumps(qc))
+            summary = static_report.collect_subject_data(
+                "fixture", root, output, dict(static_report.DEFAULT_THRESHOLDS))
+            static_report.build_subject_html(summary, output)
+            page = next(output.rglob("*.html")).read_text()
+            for value in ("OPM denoising", "AMM", "auto", "li=7", "le=2", "3024", "2000",
+                          "point magnetometer", "Good channels", "Spatial rank"):
+                self.assertIn(value, page, value)
+            self.assertEqual(summary["opm"]["rank"], 63)
+            self.assertEqual(summary["opm"]["good_channel_count"], 80)
+            sidecar.write_text(json.dumps(dict(qc, id="another")))
+            stale = static_report.collect_subject_data(
+                "fixture", root, output, dict(static_report.DEFAULT_THRESHOLDS))
+            self.assertFalse(stale.get("opm"))
+
     def test_detector_and_ica_failures_visible_even_without_final_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

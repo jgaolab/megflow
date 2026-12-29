@@ -11,28 +11,45 @@ from .geometry import fit_spm_geometry
 def spatial_model(pos_m, ori, li, le):
     """Construct internal/external projectors on *only* the retained sensors."""
     count = len(pos_m)
-    if le * (le + 2) + li * (li + 2) >= count:
+    auto = li == "auto"
+    orders = range(9, 0, -1) if auto else [li]
+    candidates = [order for order in orders if le * (le + 2) + order * (order + 2) < count]
+    if not candidates:
         raise ValueError(f"AMM orders li={li}, le={le} leave no residual space for "
-                         f"{count} channels. Reduce the orders or check bad channels.")
+                         f"{count} channels. Reduce the orders or check bad channels."
+                         + ("" if auto else ' Try li="auto" for smaller arrays.'))
     geom = fit_spm_geometry(pos_m, ori)
     r = geom["radii"]
     args = (geom.pop("pos"), geom.pop("ori"), r.max(), r.min())
     external = basis._compute_harmonic_basis(
         *args, le, geom["center"], basis._plm_hat, basis._d_plm_hat_dmajor)
-    internal = basis._compute_harmonic_basis(
-        *args, li, geom["center"], basis._qlm_hat, basis._d_qlm_hat_dmajor)
     qout = orth(external)
+    if qout.shape[1] < external.shape[1]:
+        raise ValueError("Rank-deficient AMM external basis. Check geometry or reduce le.")
     pout = qout @ qout.T
     complement = np.eye(count) - pout
-    u, singular, _ = np.linalg.svd(complement @ internal, full_matrices=False)
-    rank = int(np.sum(singular > max(internal.shape) * np.finfo(float).eps * singular[0]))
-    if qout.shape[1] < external.shape[1] or rank < internal.shape[1]:
-        raise ValueError("Rank-deficient AMM basis. Check geometry or reduce harmonic orders.")
-    pin = u[:, :rank] @ u[:, :rank].T
-    if not np.allclose(pin @ pout, 0., atol=1e-9):
-        raise ValueError("AMM internal/external separation is unstable for this geometry.")
-    return dict(**geom, Pin=pin, Pout=pout, external=external, rank=rank,
-                singular_values=singular)
+    rejected = []
+    for order in candidates:
+        internal = basis._compute_harmonic_basis(
+            *args, order, geom["center"], basis._qlm_hat, basis._d_qlm_hat_dmajor)
+        u, singular, _ = np.linalg.svd(complement @ internal, full_matrices=False)
+        rank = int(np.sum(singular > max(internal.shape) * np.finfo(float).eps * singular[0]))
+        pin = u[:, :rank] @ u[:, :rank].T
+        if rank < internal.shape[1]:
+            reason = "Rank-deficient AMM basis. Check geometry or reduce harmonic orders."
+        elif auto and singular[-1] <= np.sqrt(np.finfo(float).eps) * singular[0]:
+            # Auto avoids losing half the significant digits in a double-precision fit.
+            reason = "Ill-conditioned AMM internal basis."
+        elif not np.allclose(pin @ pout, 0., atol=1e-9):
+            reason = "AMM internal/external separation is unstable for this geometry."
+        else:
+            return dict(**geom, Pin=pin, Pout=pout, external=external, rank=rank, li=order,
+                        rejected_orders=rejected, singular_values=singular)
+        if not auto:
+            raise ValueError(reason)
+        rejected.append(dict(li=order, reason=reason))
+    raise ValueError(f"No stable AMM internal order for {count} channels with le={le}. "
+                     f"Check geometry and good channels. {reason}")
 
 
 def _denoise_window(data, model, corr_lim):

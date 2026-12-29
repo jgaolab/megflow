@@ -270,6 +270,17 @@ and model NPZ together. The FIF contains the already projected signal.
 **Do not apply the matrix a second time.** The recording ID, geometry,
 channel order and model checksum are checked on load.
 
+The subject report's **OPM denoising** panel shows the method, coil codes,
+order, number of good channels and spatial rank. In ``*_opm_qc.json``:
+
+* ``coil_model`` lists the original and effective coil codes. If
+  ``corrected`` is true, review the evidence and confirm that the point
+  approximation is appropriate. The input FIF is not rewritten.
+* For AMM, compare ``requested_li`` with the numeric ``parameters.li``
+  and ``parameters.le``. ``rejected_orders`` records numerical rejections
+  among orders meeting the channel-count constraint. ``good_channel_count``
+  is measured after pre-screening, before subsequent artifact detection.
+
 * Start with ``bad_channels`` in the QC JSON. ``existing``, ``known``,
   ``flat`` and ``gesd`` give the sources; ``excluded`` lists sensors left out
   of the fit. Check group status: ``too_small`` and ``zero_variance`` are not

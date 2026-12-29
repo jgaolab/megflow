@@ -118,6 +118,12 @@ or bad fitted channel, including one rejected *after* the fit in the
 experiment, cannot simply be dropped. Refit with a common usable input
 basis or choose another noise model.
 
+If a recording uses the :ref:`OPM point approximation <configuration-opm-denoise>`,
+the forward model uses its corrected sensor tags. A ``3024`` empty room
+needs its **own** device evidence (for example, its matching MEG JSON).
+The experiment's manufacturer is not copied to the room. Both must match
+after validation; the room never chooses a separate AMM order.
+
 MEGFlow reads the room's original file, not a separately cleaned output.
 It reuses the experiment's pre-filter, spatial model, subsequent filtering
 and resampling, reviewed ICA exclusions, and ``epochs.preproc``. AMM temporal

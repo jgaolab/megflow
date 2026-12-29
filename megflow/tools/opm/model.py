@@ -45,6 +45,8 @@ def attach_model(raw, good, qc, model):
               rank=model["rank"], geometry_sha256=_fingerprint(raw.info, good),
               good_ch_names=[raw.ch_names[i] for i in good])
     model.update(id=tag["id"], good_indices=good, good_ch_names=np.asarray(qc["good_ch_names"]),
+                 coil_types=np.array([raw.info["chs"][i]["coil_type"] for i in good], dtype=int),
+                 coil_model=json.dumps(qc["coil_model"], sort_keys=True),
                  method=qc["method"], parameters=json.dumps(qc["parameters"], sort_keys=True),
                  geometry_sha256=qc["geometry_sha256"], coord_frame=qc["coord_frame"])
     for key in ("scores", "windows"):
@@ -66,6 +68,12 @@ def _validate(raw, model, qc):
     indices = model["good_indices"]
     count = len(indices)
     tag = marker(raw)
+    # Older models predate coil provenance and retain their existing checks.
+    if "coil_types" in model and (
+            model["coil_types"].tolist() != [raw.info["chs"][i]["coil_type"] for i in indices]
+            or json.loads(str(model["coil_model"])) != qc.get("coil_model")
+            or qc.get("good_channel_count") != count):
+        raise ValueError("OPM coil model does not match the fitted FIF or QC; rerun preprocessing.")
     if (not tag or tag["id"] != qc["id"] or str(model["id"]) != qc["id"]
             or tag["excluded"] != qc["bad_channels"]["excluded"]
             or str(model["geometry_sha256"]) != qc["geometry_sha256"]

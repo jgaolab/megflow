@@ -851,12 +851,20 @@ String forwardProjectionGuard(Map config, String path, boolean stub) {
     ln -s "${manifest}" forward-projection.guard"""
 }
 
+String opmMetadataHash(def rawPath) {
+    // Match the adjacent JSON consulted by tools/opm/sensors.py. Missing
+    // metadata is significant too: a subsequent addition must break resume.
+    def path = rawPath.toString()
+    def metadata = path.replaceFirst(/(?i)\.fif(\.gz)?$/, '.json')
+    return metadata == path ? 'not-fif' : fileSha256(metadata)
+}
+
 String preprocCodeHash(Map config, String script) {
     def base = megflowCodeDir(config)
     def sources = [script, "${base}/utils.py"]
     def opm = opmMethod(config)
     if (opm) {
-        def modules = ['__init__', 'stage', 'geometry', 'bad_channels', 'model', opm]
+        def modules = ['__init__', 'stage', 'geometry', 'sensors', 'bad_channels', 'model', opm]
         if (opm == 'amm') modules << '_harmonics'
         sources.addAll(modules.collect { "${base}/tools/opm/${it}.py" })
     }
@@ -3107,8 +3115,10 @@ workflow {
             .map { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, orig_raw_path ->
                 // A digest calculated inside script: is too late for -resume.
                 def script = "${megflowCodeDir(effective_config)}/meg_preproc_osl.py"
+                def inputs = preprocCodeHash(effective_config, script)
+                if (opmMethod(effective_config)) inputs += '|' + opmMetadataHash(orig_raw_path)
                 tuple(dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir,
-                      effective_config, orig_raw_path, preprocCodeHash(effective_config, script),
+                      effective_config, orig_raw_path, inputs,
                       workflow.workDir.toString())
             }
 
@@ -3284,7 +3294,8 @@ workflow {
             .filter { row -> row[6]._recording.opm_room }
             .map { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, orig_raw_path ->
                 tuple([recordingKey(dataset_name, orig_raw_path), true], orig_raw_path,
-                      effective_config._recording.raw_input_fingerprint, effective_config._recording.profile_name)
+                      effective_config._recording.raw_input_fingerprint + '|' + opmMetadataHash(orig_raw_path),
+                      effective_config._recording.profile_name)
             }
         native_cov_raw_candidates_ch = native_clean_subject_ch
             .map { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, orig_raw_path, clean_raw_path, target_mri_subject_id, clean_hash ->

@@ -559,7 +559,7 @@ and low-passes at 100 Hz. The next filter only narrows the upper cutoff.
                steps = [
                    [opm_denoise: [method: "hfc", order: 2]],
                    // For AMM, replace the line above with:
-                   // [opm_denoise: [method: "amm", li: 9, le: 2, window: 10.0, corr_lim: 0.98]],
+                   // [opm_denoise: [method: "amm", li: "auto", le: 2, window: 10.0, corr_lim: 0.98]],
                    [filter: [l_freq: null, h_freq: 80.0]],
                    [resample: [sfreq: 250]]
                ]
@@ -568,6 +568,14 @@ and low-passes at 100 Hz. The next filter only narrows the upper cutoff.
        }
      }
    }
+
+**Smaller arrays, including 80-channel OPM-COG exports.** For HFC keep
+the first line above. For AMM replace it with the commented alternative;
+do not run both. Keep each original MEG JSON next to its FIF. With
+``li: "auto"`` the order is chosen after channel screening. Omitting
+``li`` still requests order 9, which requires at least 108 good channels
+with ``le: 2``. Check the coil model and the actual order in the subject
+report before extending the run.
 
 **AMM, returning to 1–100 Hz after denoising.** This example groups a
 dual-axis array by sensor axis before screening. Use ``axis_count: 2``
@@ -583,7 +591,7 @@ single group. The later 1 Hz high-pass removes the 0.1–1 Hz band.
            steps = "meg_ica"
            preproc {
                steps = [
-                   [opm_denoise: [method: "amm",
+                   [opm_denoise: [method: "amm", li: "auto",
                        bad_channels: [group_by: "axis", axis_count: 2]]],
                    [filter: [l_freq: 1.0, h_freq: null]],
                    [resample: [sfreq: 250]]

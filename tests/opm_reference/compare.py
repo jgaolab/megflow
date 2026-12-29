@@ -18,7 +18,12 @@ def inputs(folder, demo):
     cases = {}
     for axis in range(3):
         pos, ori = array_geometry(axis)
-        cases["XYZ"[axis]] = (pos, ori, np.array([3., 16.]))
+        cases["XYZ"[axis]] = (pos, ori, np.array([3., 16.]), 9., False)
+    # Independent, explicit SPM orders on either side of the 72-channel
+    # boundary. Do not use the Python selector to generate its own oracle.
+    pos, ori = array_geometry(size=80, partial=False)
+    cases["auto80"] = (pos, ori, np.empty(0), 7., True)
+    cases["auto71"] = (pos, ori, np.arange(72., 81.), 6., True)
     if demo:
         import mne
         for path in sorted(demo.glob("sub-*/amm_spatial_model.npz")):
@@ -27,8 +32,8 @@ def inputs(folder, demo):
                 good = ref["good_indices"]
                 assert np.array_equal(np.asarray(info["ch_names"])[good], ref["good_ch_names"])
                 loc = np.array([info["chs"][i]["loc"] for i in good])
-            cases[path.parent.name] = (loc[:, :3], loc[:, 9:12], np.empty(0))
-    for name, (pos, ori, bad) in cases.items():
+            cases[path.parent.name] = (loc[:, :3], loc[:, 9:12], np.empty(0), 9., False)
+    for name, (pos, ori, bad, li, auto) in cases.items():
         # Single precision matches the actual storage of spm_eeg_ft2spm.
         rng = np.random.default_rng(100)
         sfreq = 250.
@@ -39,7 +44,7 @@ def inputs(folder, demo):
         for method, threshold in [("space", 1.), ("cca", .98)]:
             savemat(folder / f"{name}_{method}_input.mat",
                     dict(pos_m=pos, ori=ori, data=data.astype("f"), bad=bad,
-                         sfreq=sfreq, li=9., le=2., window=10., corr_lim=threshold))
+                         sfreq=sfreq, li=li, auto_li=auto, le=2., window=10., corr_lim=threshold))
 
 
 def relative(x, ref):
@@ -66,8 +71,10 @@ def compare(folder):
         raw = mne.io.RawArray(data.copy(), info, verbose=False)
         raw.info["bads"] = [names[int(i) - 1] for i in np.atleast_1d(src["bad"])]
         np.testing.assert_array_equal(picks, mne.pick_types(raw.info, meg=True))
-        out, model = apply_amm(raw, picks, li=int(src["li"]), le=int(src["le"]),
+        requested = "auto" if src.get("auto_li", False) else int(src["li"])
+        out, model = apply_amm(raw, picks, li=requested, le=int(src["le"]),
                                window=src["window"], corr_lim=src["corr_lim"])
+        assert model["li"] == int(src["li"])
         y = ref["Y"][:, :-1]
         assert np.linalg.norm(ref["Y"][:, -1]) == 0, "SPM final boundary has changed"
         trace = ref["trace"]
@@ -99,7 +106,7 @@ def compare(folder):
         np.testing.assert_array_equal(counts, np.atleast_1d(trace["removed"]))
         row = dict(case=prefix, input_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                    axis="XYZ"[model["axis"]], good=len(picks), rank=ref_rank,
-                   external_error=err_outer,
+                   requested_li=requested, li=model["li"], external_error=err_outer,
                    projection_error=err_p, waveform_error=err_y, spm_removed=counts,
                    python_removed=[w["removed"] for w in model["windows"]],
                    spm_last_sample_norm=float(np.linalg.norm(ref["Y"][:, -1])))

@@ -1,14 +1,66 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 import mne
 import numpy as np
+from mne.io.constants import FIFF
 
 from opm_data import recording, run_osl
 
 
 class OPMStageTests(unittest.TestCase):
+    def test_opm_export_needs_independent_evidence_and_valid_geometry(self):
+        from tools.opm.stage import prepare
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sub-01_ses-opm_task-aef_meg.fif"
+            raw = recording()
+            for ch in raw.info["chs"][:40]:
+                ch["coil_type"] = FIFF.FIFFV_COIL_VV_MAG_T3
+            raw.save(path, verbose=False)
+            for meta in ({}, {"Manufacturer": "Neuromag", "ManufacturersModelName": "OPM"},
+                         {"Manufacturer": "unknown", "TaskName": "OPM"},
+                         {"ManufacturersModelName": "non-OPM"},
+                         {"Manufacturer": "MEGIN", "ManufacturersModelName": "QuSpin"},
+                         {"Manufacturer": "OPM", "ManufacturersModelName": "Vectorview306"},
+                         {"Manufacturer": "NotQuanmag"}, {"Manufacturer": "OPM", "MEGChannelCount": 41}):
+                with self.subTest(meta=meta):
+                    path.with_suffix(".json").write_text(json.dumps(meta))
+                    with mne.io.read_raw_fif(path, verbose=False) as trial:
+                        with self.assertRaisesRegex(ValueError, "3024"):
+                            prepare(trial, {"method": "hfc", "picks": trial.ch_names[:20]})
+                        self.assertEqual(trial.info["chs"][0]["coil_type"], 3024)
+            path.with_suffix(".json").write_text(json.dumps({"Manufacturer": "Quanmag Healthcare"}))
+            with mne.io.read_raw_fif(path, verbose=False) as trial:
+                trial.info["chs"][0]["loc"][9:] = 0.
+                with self.assertRaisesRegex(ValueError, "unit measurement"):
+                    prepare(trial, {"method": "amm"})
+                self.assertEqual(trial.info["chs"][0]["coil_type"], 3024)
+            with mne.io.read_raw_fif(path, verbose=False) as trial:
+                with self.assertWarnsRegex(RuntimeWarning, "3024.*2000"):
+                    _, qc = prepare(trial, {"method": "hfc", "picks": trial.ch_names[:20]})
+                self.assertEqual(qc["coil_model"]["source"], "sidecar")
+                self.assertEqual([int(c["coil_type"]) for c in trial.info["chs"][:40]],
+                                 [2000] * 20 + [3024] * 20)
+                self.assertEqual(trial.info["chs"][-1]["coil_type"], raw.info["chs"][-1]["coil_type"])
+
+    def test_header_identity_and_squid_markers(self):
+        from tools.opm.stage import prepare
+        raw = recording()
+        for ch in raw.info["chs"][:40]:
+            ch["coil_type"] = FIFF.FIFFV_COIL_VV_MAG_T3
+        with raw.info._unlock():
+            raw.info["device_info"] = dict(type="Optically pumped magnetometer")
+        mixed = raw.copy()
+        mixed.set_channel_types({"OPM039": "grad"}, on_unit_change="ignore")
+        with self.assertRaisesRegex(ValueError, "3024"):
+            prepare(mixed, {"method": "amm"})
+        with self.assertWarnsRegex(RuntimeWarning, "3024.*2000"):
+            _, qc = prepare(raw, {"method": "amm"})
+        self.assertEqual(qc["coil_model"]["source"], "fif")
+        self.assertEqual(raw.info["chs"][0]["coil_type"], 2000)
+
     def test_filter_order_and_inheritance(self):
         from tools.opm.stage import prepare
         raw = recording()

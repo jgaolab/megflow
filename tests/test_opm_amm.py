@@ -7,6 +7,62 @@ from opm_data import recording
 
 
 class AMMTests(unittest.TestCase):
+    def test_auto_uses_highest_supported_order_and_matches_explicit(self):
+        from tools.opm.amm import spatial_model
+        from test_opm_geometry import array_geometry
+        for n, le, expected in ((80, 2, 7), (71, 2, 6), (72, 2, 7), (80, 3, 7), (136, 2, 9)):
+            with self.subTest(n=n, le=le):
+                xyz, ori = array_geometry(size=n, partial=False)
+                auto = spatial_model(xyz, ori, "auto", le)
+                fixed = spatial_model(xyz, ori, expected, le)
+                self.assertEqual(auto["li"], expected)
+                self.assertEqual(auto["rank"], expected * (expected + 2))
+                np.testing.assert_allclose(auto["Pin"], fixed["Pin"], atol=1e-12)
+        with self.assertRaisesRegex(ValueError, "no residual space"):
+            spatial_model(xyz[:80], ori[:80], 9, 2)
+        with self.assertRaisesRegex(ValueError, "auto.*11"):
+            spatial_model(xyz[:11], ori[:11], "auto", 2)
+        with self.assertRaisesRegex(ValueError, "positions"):
+            spatial_model(xyz * 1000, ori, "auto", 2)
+
+    def test_auto_rejects_deficient_and_ill_conditioned_bases(self):
+        from tools.opm.amm import spatial_model
+        from test_opm_geometry import array_geometry
+        # 80 channels but only 60 distinct locations and directions.
+        xyz, ori = array_geometry(size=60, partial=False)
+        xyz, ori = np.vstack((xyz, xyz[:20])), np.vstack((ori, ori[:20]))
+        with self.assertRaisesRegex(ValueError, "Rank-deficient"):
+            spatial_model(xyz, ori, 7, 2)
+        model = spatial_model(xyz, ori, "auto", 2)
+        self.assertEqual(model["li"], 6)
+        self.assertEqual(model["rank"], 48)
+        self.assertIn("Rank-deficient", model["rejected_orders"][-1]["reason"])
+        # Near-duplicates restore nominal rank, but not numerical stability.
+        xyz[-20:] += np.random.default_rng(90).normal(scale=1e-10, size=(20, 3))
+        almost = spatial_model(xyz, ori, "auto", 2)
+        self.assertEqual(almost["li"], 6)
+        self.assertEqual(almost["rejected_orders"][0]["li"], 7)
+        self.assertIn("Ill-conditioned", almost["rejected_orders"][0]["reason"])
+
+    def test_auto_uses_good_channels_and_preserves_requested_order(self):
+        from tools.opm.stage import make_stage, check_recipe
+        raw = recording(80)
+        raw.info["bads"] = list(raw.ch_names[:9])
+        result = {}
+        make_stage(result)({"raw": raw}, {"method": "amm", "li": "auto"})
+        qc = result["qc"]
+        self.assertLessEqual(qc["good_channel_count"], 71)
+        self.assertEqual(qc["parameters"]["li"], 6)
+        self.assertEqual(qc["parameters"]["le"], 2)
+        self.assertEqual(qc["requested_li"], "auto")
+        self.assertEqual(qc["rank"], 48)
+        for option in ({"le": "auto"}, {"li": "7"}, {"li": True}, {"li": 0},
+                       {"li": 3.0}, {"li": "AUTO"}, {"window": "auto"}):
+            with self.assertRaises(ValueError):
+                check_recipe([{"opm_denoise": {"method": "amm", **option}}])
+        with self.assertRaisesRegex(ValueError, "li=9, le=2"):
+            make_stage({})({"raw": recording(80)}, {"method": "amm"})
+
     def test_space_and_last_sample(self):
         from tools.opm.amm import apply_amm
         raw = recording(60, samples=1001)

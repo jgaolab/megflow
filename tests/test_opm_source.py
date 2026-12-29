@@ -225,6 +225,23 @@ class OPMSourceTests(unittest.TestCase):
         room.info["dev_head_t"]["trans"][0, 3] = .014
         return room.reorder_channels(room.ch_names[::-1])
 
+    def test_room_needs_its_own_opm_evidence_and_matches_point_model(self):
+        from tools.opm.noise import prepare_empty_room
+        epochs = self.prepare("hfc")
+        basis = forward_solution.load_source_model(epochs.info, self.path)
+        path = self.folder / "task-room_meg.fif"
+        room = self.room()
+        for idx in mne.pick_types(room.info, meg="mag", exclude=[]):
+            room.info["chs"][idx]["coil_type"] = 3024
+        room.save(path, verbose=False)
+        with self.assertRaisesRegex(ValueError, "3024"):
+            prepare_empty_room(path, basis, epochs, {})
+        path.with_suffix(".json").write_text('{"Manufacturer": "Quanmag Healthcare"}')
+        with self.assertWarnsRegex(RuntimeWarning, "3024.*2000"):
+            aligned, stats = prepare_empty_room(path, basis, epochs, {})
+        self.assertTrue(stats["coil_model"]["corrected"])
+        self.assertEqual({ch["coil_type"] for ch in aligned.info["chs"]}, {2000})
+
     def test_empty_room_dominant_noise_mode_is_not_a_rank_cutoff(self):
         # After post-QC row selection the output basis has full row rank.
         # One large interference direction does not erase the other sensors.

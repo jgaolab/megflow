@@ -428,6 +428,27 @@ it selects non-reference magnetometers, not EEG, triggers or gradiometers.
 For a mixed array, set ``picks`` to an explicit list of OPM channel names.
 The spatial model uses their original recording order.
 
+**An OPM export tagged as a Vectorview magnetometer.** MNE's generic
+``mag`` channel can carry coil code ``3024``. This code is also valid for
+real SQUID hardware. Only when HFC or AMM is explicitly requested does
+MEGFlow check whether a magnetometer-only MEG array tagged entirely
+``3024`` has independent OPM evidence. It checks the FIF device type/model
+and the adjacent, same-stem JSON (e.g. ``sub-01_task-rest_meg.json``).
+Keep the original ``Manufacturer`` or ``ManufacturersModelName`` field with
+the FIF. Recognized identifiers include Quanmag, QuSpin, FieldLine, QZFM,
+OPM and "optically pumped magnetometer".
+
+For example, a Quanmag export with valid positions and unit directions
+is processed as point magnetometers (``2000``) on **selected channels only**.
+This is an approximation, not a calibrated coil definition. It produces a
+warning and a :ref:`QC record <outputs-opm>`; only the derivatives use the
+new tags. Check the model before source imaging. Native supported sensors
+retain their own tags. A name like ``ses-opm``, a channel count, ``picks``
+or ``meg_vendor = "opm"`` does not prove the device type. If identification
+is missing, contradictory or inconsistent with the array, verify the
+original acquisition metadata or correct the converter. Do not relabel
+SQUID files or add a ``coil_type`` option to the recipe.
+
 **What happens inside the step?**
 
 1. Apply a zero-phase FIR high-pass at 0.1 Hz to the selected sensors.
@@ -473,13 +494,29 @@ The spatial model uses their original recording order.
    * - AMM: ``li``, ``le``
      - Internal order ``9``, external order ``2``. Requires more than
        ``li * (li + 2) + le * (le + 2)`` good channels (107 at these orders),
-       valid prolate geometry and full-rank bases. Reduce orders explicitly
-       for smaller arrays. There is no automatic switch to HFC.
+       valid prolate geometry and full-rank bases. An explicit integer
+       is never lowered. Use ``li: "auto"`` for smaller arrays or to adapt
+       to screening. There is no automatic switch to HFC.
    * - AMM: ``window``, ``corr_lim``
      - ``10.0`` seconds and ``0.98``. Remove temporal directions whose
        canonical correlation exceeds the limit. ``1.0`` disables temporal
        removal. Windows stop at acquisition breaks. A short tail still
        receives the spatial projection; unreliable temporal fits are logged.
+
+**Choosing an internal order.** For ``[opm_denoise: [method: "amm",
+li: "auto", le: 2]]``, the external order remains 2. After screening,
+MEGFlow tries internal orders from 9 down to 1 and keeps the highest
+order that leaves residual space, has full numerical rank and separates
+the internal and external fields. In auto mode the projected internal
+basis must also have a smallest-to-largest singular-value ratio above
+the square root of double-precision machine epsilon. Invalid sensor
+geometry or an unusable external basis is an error, not a reason to
+change algorithms. If no order qualifies, the task fails.
+
+With ``le: 2``, 80 good channels allow at most ``li: 7`` (63 internal plus
+8 external components); 71 allow at most ``li: 6``. This is a numerical
+feasibility check, not an estimate of optimal signal quality. Review the
+selected order and rank across recordings before comparing them.
 
 HFC uses the `MNE point-sensor HFC projector
 <https://mne.tools/1.8/generated/mne.preprocessing.compute_proj_hfc.html>`__.

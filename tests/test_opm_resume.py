@@ -230,6 +230,11 @@ class OPMResumeTests(unittest.TestCase):
                 self.assertIn("ica_exclude", meta["empty_room"])
                 self.assertEqual(len(list(self.out.rglob("*_opm_model.npz"))), 1)
             self.assertEqual(self.pipeline(mode + "-resume")["source_imaging"], "CACHED")
+        path.with_suffix(".json").write_text('{"Manufacturer": "QuSpin"}')
+        states = self.pipeline("new-room-sidecar")
+        self.assertEqual(states["compute_covariance"], "COMPLETED")
+        self.assertEqual(states["run_ica"], "CACHED")
+        self.assertEqual(states["forward_solution"], "CACHED")
         room._data[:36] *= 2.
         room.save(path, overwrite=True, verbose=False)
         states = self.pipeline("new-room")
@@ -278,6 +283,7 @@ class OPMResumeTests(unittest.TestCase):
         self.configure('method:"hfc"', "meg_artifacts")
         self.pipeline("first", False, True)
         for file, expected in (("amm.py", "CACHED"), ("hfc.py", "COMPLETED"),
+                               ("sensors.py", "COMPLETED"),
                                ("bad_channels.py", "COMPLETED")):
             script = self.code / "tools/opm" / file
             script.write_text(script.read_text() + "\n# test fingerprint\n")
@@ -286,6 +292,23 @@ class OPMResumeTests(unittest.TestCase):
         self.assertEqual(self.pipeline("known", stub=True)["meg_basic_preproc"], "COMPLETED")
         self.configure('method:"hfc", order:2', "meg_artifacts")
         self.assertEqual(self.pipeline("order", stub=True)["meg_basic_preproc"], "COMPLETED")
+
+    def test_opm_sidecar_is_an_input_only_where_it_is_used(self):
+        self.configure('method:"amm", li:"auto"', "meg_artifacts")
+        meta = next(self.meg.glob("*rest*.fif")).with_suffix(".json")
+        self.pipeline("no metadata", False, True)
+        meta.write_text('{"Manufacturer":"Quanmag"}')
+        self.assertEqual(self.pipeline("add metadata", stub=True)["meg_basic_preproc"], "COMPLETED")
+        self.assertEqual(self.pipeline("same metadata", stub=True)["meg_basic_preproc"], "CACHED")
+        meta.write_text('{"Manufacturer":"Neuromag"}')
+        self.assertEqual(self.pipeline("edit metadata", stub=True)["meg_basic_preproc"], "COMPLETED")
+        meta.unlink()
+        self.assertEqual(self.pipeline("remove metadata", stub=True)["meg_basic_preproc"], "COMPLETED")
+        self.config.write_text(self.config.read_text().replace(
+            '[opm_denoise:[method:"amm", li:"auto"]],', ''))
+        self.assertEqual(self.pipeline("ordinary", stub=True)["meg_basic_preproc"], "COMPLETED")
+        meta.write_text('{"Manufacturer":"Quanmag"}')
+        self.assertEqual(self.pipeline("ordinary metadata", stub=True)["meg_basic_preproc"], "CACHED")
 
     def test_reverting_method_does_not_reuse_overwritten_output(self):
         for name in ("off", "hfc", "amm", "hfc", "off"):

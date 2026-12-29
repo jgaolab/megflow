@@ -11,6 +11,31 @@ from opm_data import recording, run_osl
 
 
 class OPMPipelineTests(unittest.TestCase):
+    def test_point_approximation_round_trip_does_not_touch_input(self):
+        from tools.opm.model import load_opm_model
+        from tools.opm.source import load_source_model
+        raw = recording()
+        for ch in raw.info["chs"][:40]:
+            ch["coil_type"] = 3024
+        raw.save(self.source, verbose=False)
+        before = self.source.read_bytes()
+        self.source.with_suffix(".json").write_text('{"Manufacturer": "QuSpin"}')
+        result = run_osl(self.source, self.folder, {
+            "preproc": [{"opm_denoise": {"method": "hfc"}}], "digitization": {"enabled": False}})
+        self.assertEqual(result.returncode, 0, result.stderr[-900:])
+        self.assertEqual(self.source.read_bytes(), before)
+        output = mne.io.read_raw_fif(self.path, verbose=False)
+        basis = load_source_model(output.info, self.path)
+        self.assertEqual({ch["coil_type"] for ch in basis.info["chs"]}, {2000})
+        qc = basis.fitted["qc"]
+        self.assertEqual(qc["good_channel_count"], len(basis.info.ch_names))
+        self.assertEqual(qc["coil_model"]["original"], [3024])
+        self.assertEqual(qc["coil_model"]["effective"], [2000])
+        self.assertTrue(qc["coil_model"]["corrected"])
+        output.info["chs"][basis.fitted["good_indices"][0]]["coil_type"] = 3024
+        with self.assertRaisesRegex(ValueError, "coil"):
+            load_opm_model(self.path, output)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
