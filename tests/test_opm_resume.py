@@ -77,13 +77,36 @@ class OPMResumeTests(unittest.TestCase):
         print(label, states, flush=True)
         return states
 
-    def test_source_rejects_unmatched_noise(self):
+    def test_source_rejects_none(self):
         self.configure('method:"amm"', "meg_all")
         self.config.write_text(self.config.read_text().replace(
-            'noise_covariance_mode: "epochs"', 'noise_covariance_mode: "ad_hoc"'))
+            'noise_covariance_mode: "epochs"', 'noise_covariance_mode: "none"'
+        ).replace('source_methods: []', 'source_methods: ["LCMV"]'))
         _, log = self.runner.run_pipeline(self.config, self.out, expect_success=False)
         self.assertIn("opm_denoise", log)
         self.assertIn("noise_covariance_mode", log)
+
+    def test_opm_room_cannot_be_missing_or_be_the_target_itself(self):
+        for task, message in (("emptr", "OPM empty room not imported"),
+                              ("rest", "OPM raw covariance requires a distinct empty room")):
+            self.configure('method:"hfc"', "meg_all")
+            self.config.write_text(self.config.read_text().replace(
+                'noise_covariance_mode: "epochs"',
+                f'noise_covariance_mode: "raw", raw_covariance_task_id: "{task}"'))
+            _, log = self.runner.run_pipeline(self.config, self.out, expect_success=False)
+            self.assertIn(message, log)
+
+    def test_physical_reference_is_not_a_pseudomri_input(self):
+        shutil.copyfile(next(self.meg.glob("*rest*")), self.meg / "sub-01_task-emptr_run-01_meg.fif")
+        self.configure('method:"hfc"', "all")
+        self.config.write_text(self.config.read_text().replace(
+            'noise_covariance_mode: "epochs"', 'noise_covariance_mode: "raw"'
+        ).replace('method: "freesurfer", is_bids: true', 'method: "pseudomri", is_bids: false'))
+        self.pipeline("pseudo-room", resume=False, stub=True)
+        scripts = [p.read_text() for p in self.out.rglob(".command.sh")]
+        pseudo, = [script for script in scripts if "pseudomri-output.guard" in script]
+        self.assertIn("task-rest", pseudo)
+        self.assertNotIn("task-emptr", pseudo)
 
     def test_source_and_resume(self):
         self.configure('method:"hfc"', "meg_all")
@@ -129,7 +152,7 @@ class OPMResumeTests(unittest.TestCase):
         self.assertEqual((qc["method"], qc["parameters"]["order"]), ("hfc", 2))
         self.assertTrue(list(self.out.rglob("*_bad_channels.txt")))
 
-    def test_real_opm_source_and_resume(self):
+    def conductor(self):
         """Small non-spherical conductor, real MNE solvers, no participant MRI."""
         from mne.io.constants import FIFF
         center = np.array([.011, -.013, .022])
@@ -148,6 +171,10 @@ class OPMResumeTests(unittest.TestCase):
                                mne.make_bem_solution(conductor))
         src = mne.setup_volume_source_space(pos=31., sphere=(*center, .052), exclude=4.)
         mne.write_source_spaces(folder / "sub-01_ico4_bem_white_surface-src.fif", src)
+        return trans
+
+    def test_real_opm_source_and_resume(self):
+        trans = self.conductor()
         for method, kind, label in (("amm", "epochs", "evoked"), ("hfc", "raw", "raw")):
             options = 'method:"amm", li:3, le:2' if method == "amm" else 'method:"hfc"'
             self.configure(options, "meg_all")
@@ -172,6 +199,47 @@ class OPMResumeTests(unittest.TestCase):
             self.assertEqual(meta["opm"]["method"], method)
             self.assertLessEqual(meta["rank"]["mag"], meta["opm"]["spatial_rank"])
             self.assertEqual(self.pipeline(method + "-resume")["source_imaging"], "CACHED")
+
+    def test_independent_room_and_ad_hoc_source(self):
+        trans = self.conductor()
+        room = mne.io.read_raw_fif(next(self.meg.glob("*rest*")), preload=True, verbose=False)
+        room._data[:36] = np.random.default_rng(733).normal(
+            scale=1.e-12, size=(36, room.n_times))
+        path = self.meg / "sub-01_task-emptr_run-01_meg.fif"
+        for mode, method in (("ad_hoc", "hfc"), ("raw", "amm")):
+            if mode == "raw":
+                room.reorder_channels(room.ch_names[::-1]).save(path, verbose=False)
+            self.configure('method:"amm", li:3, le:2' if method == "amm" else 'method:"hfc"', "meg_all")
+            self.config.write_text(self.config.read_text().replace(
+                'coreg: [visualize: false]', f'coreg: [visualize:false, supplied_trans_file:"{trans}"]'
+            ).replace('noise_covariance_mode: "epochs"', f'noise_covariance_mode: "{mode}"'
+            ).replace('source_methods: []', 'source_methods:["dSPM","LCMV"],'
+                      'LCMV:[data_covariance:[method:"empirical"]]'))
+            self.assertEqual(self.pipeline(mode, False)["source_imaging"], "COMPLETED")
+            meta_path, = self.out.rglob("resolved-rank.json")
+            meta = json.loads(meta_path.read_text())["opm"]
+            self.assertEqual(meta["noise_covariance_mode"], mode)
+            for solver in ("dSPM", "LCMV"):
+                stc = next(self.out.rglob(f"event_evoked_{solver}-ico4-vl.stc"))
+                estimate = mne.read_source_estimate(stc)
+                self.assertTrue(np.isfinite(estimate.data).all())
+                self.assertGreater(np.linalg.norm(estimate.data), 0.)
+            if mode == "raw":
+                self.assertIn("task-emptr", meta["empty_room"]["recording"])
+                self.assertEqual(meta["empty_room"]["sfreq"], 200.)
+                self.assertIn("ica_exclude", meta["empty_room"])
+                self.assertEqual(len(list(self.out.rglob("*_opm_model.npz"))), 1)
+            self.assertEqual(self.pipeline(mode + "-resume")["source_imaging"], "CACHED")
+        room._data[:36] *= 2.
+        room.save(path, overwrite=True, verbose=False)
+        states = self.pipeline("new-room")
+        self.assertEqual(states["compute_covariance"], "COMPLETED")
+        self.assertEqual(states["source_imaging"], "COMPLETED")
+        self.assertEqual(states["run_ica"], "CACHED")
+        self.assertEqual(states["forward_solution"], "CACHED")
+        updated = json.loads(meta_path.read_text())["opm"]
+        self.assertNotEqual(updated["noise_sha256"], meta["noise_sha256"])
+        self.assertEqual(updated["model_sha256"], meta["model_sha256"])
 
     def test_full_pipeline_and_resume(self):
         for method, options in (("hfc", 'method:"hfc", order:2'),

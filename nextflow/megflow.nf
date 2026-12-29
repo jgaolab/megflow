@@ -777,9 +777,9 @@ void validateOpm(Map config, String context) {
         throw new IllegalArgumentException("${context}: put a single opm_denoise (hfc or amm) first, instead of maxwell_filter")
     }
     if (parseMegPipelineSteps(cfgText(config, ['steps'], 'meg_all')).megStage >= 3 &&
-            noiseCovarianceMode(config) != 'epochs') {
-        throw new IllegalArgumentException("${context}: opm_denoise requires same-recording " +
-            "covariance.noise_covariance_mode='epochs' for source analysis.")
+            noiseCovarianceMode(config) == 'none') {
+        throw new IllegalArgumentException("${context}: opm_denoise requires " +
+            "covariance.noise_covariance_mode='epochs', 'raw' or 'ad_hoc' for source analysis.")
     }
     if (cfgBool(config, ['artifacts', 'interpolate_bads'], false) ||
             cfgBool(config, ['epochs', 'interpolate_bads'], false)) {
@@ -789,6 +789,49 @@ void validateOpm(Map config, String context) {
 
 String opmSourceArg(Map config, def dir, def id) {
     return opmMethod(config) ? "--opm_preproc_file \"${dir}/${id}/${id}_preproc-raw.fif\"" : ''
+}
+
+// Resolve references within one imported dataset, before scheduling any
+// preprocessing or choosing the participant recording for pseudo-MRI.
+void markOpmRooms(Map recordings) {
+    def physical = [] as Set
+    def cleaned = [] as Set
+    def self = [] as Set
+    recordings.each { id, config ->
+        def steps = config._steps
+        if (steps.runMeg && steps.megStage >= 3 && noiseCovarianceMode(config) == 'raw') {
+            def taskId = cfgText(config, ['covariance', 'raw_covariance_task_id'], 'emptr')
+            def ref = recordingOutputId(replaceRecordingTaskEntity(config._recording.meta.path, taskId))
+            if (opmMethod(config)) {
+                if (ref == id) self << id
+                else physical << ref
+            } else if (ref != id) {
+                cleaned << ref
+            }
+        }
+    }
+    def missing = physical - recordings.keySet()
+    if (missing) {
+        throw new IllegalArgumentException("OPM empty room not imported: ${missing}. " +
+            "Check raw_covariance_task_id and the recording selection.")
+    }
+    // A room can inherit the dataset's raw-noise request; on its own it
+    // is not a valid experiment/reference pair.
+    def unpaired = self - physical - cleaned
+    if (unpaired) {
+        throw new IllegalArgumentException("OPM raw covariance requires a distinct empty room: ${unpaired}.")
+    }
+    physical.each { id ->
+        recordings[id]._recording.opm_room = true
+        recordings[id]._recording.room_only = !cleaned.contains(id)
+    }
+}
+
+Map opmEmptyRoomSettings(Map config, def dir, def id) {
+    def icaDir = "${dir}/${processOutputDir('ica')}/${id}"
+    return [steps: asList(moduleConfig(config, 'preproc').preproc).drop(1),
+            ica_file: "${icaDir}/${id}_preproc-raw_ica.fif",
+            exclude_file: "${icaDir}/marked_components.txt"]
 }
 
 String sourceInputHash(Map config, String inputHash) {
@@ -2044,6 +2087,13 @@ process compute_covariance {
     if (noise_covariance_mode == 'raw' && modulePreprocConfigured(effective_config, 'epochs')) {
         covariance_config.analysis_preproc = cfgGet(effective_config, ['epochs', 'preproc'], [])
     }
+    if (opmMethod(effective_config) && noise_covariance_mode in ['raw', 'ad_hoc']) {
+        code_hash += '|' + fileSha256("${megflowCodeDir(effective_config)}/tools/opm/noise.py")
+        if (noise_covariance_mode == 'raw') {
+            covariance_config.opm_empty_room = opmEmptyRoomSettings(effective_config, preproc_dir, subject_key[1])
+            code_hash += '|' + fileSha256("${megflowCodeDir(effective_config)}/apply_ica.py")
+        }
+    }
     covar_config = configJson(covariance_config)
     src_config = configJson(source_config)
     noise_covariance_file = noise_covariance_mode == 'none' ? '' :
@@ -2825,16 +2875,18 @@ workflow {
                         "Imported recordings in dataset ${dataset_name} share output identifiers: ${duplicateOutputIds}"
                     )
                 }
-                rawPaths.collect { raw_subject_path ->
-                        def recordingConfig = attachRecordingSteps(
-                            asMap(effective_config),
-                            effectiveRecordingConfig(asMap(effective_config), raw_subject_path),
-                            raw_subject_path
-                        )
-                        recordingConfig.code_dir = cfgText(recordingConfig, ['code_dir'], megflowCodeDir(recordingConfig))
-                        recordingConfig._recording.raw_input_fingerprint = fileStatFingerprint(raw_subject_path)
-                        tuple(dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, recordingConfig, raw_subject_path)
-                    }
+                def recordings = rawPaths.collectEntries { rawPath ->
+                    def config = attachRecordingSteps(asMap(effective_config),
+                        effectiveRecordingConfig(asMap(effective_config), rawPath), rawPath)
+                    config.code_dir = cfgText(config, ['code_dir'], megflowCodeDir(config))
+                    config._recording.raw_input_fingerprint = fileStatFingerprint(rawPath)
+                    [(recordingOutputId(rawPath)): config]
+                }
+                markOpmRooms(recordings)
+                rawPaths.collect { rawPath ->
+                    tuple(dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir,
+                          t1_dir, recordings[recordingOutputId(rawPath)], rawPath)
+                }
             }
     }
 
@@ -2865,7 +2917,7 @@ workflow {
         if (anatomyPlan.runPseudomri) {
             pseudo_subject_inputs_ch = native_raw_subject_ch
                 .filter { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, raw_subject_path ->
-                    asMap(effective_config._steps).runAnatomy &&
+                    asMap(effective_config._steps).runAnatomy && !effective_config._recording.opm_room &&
                         cfgText(effective_config, ['anatomy', 'method'], 'freesurfer').toLowerCase() == 'pseudomri'
                 }
                 .map { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, raw_subject_path ->
@@ -3026,7 +3078,7 @@ workflow {
     if (megPlan.enabled) {
         native_meg_raw_ch = native_raw_subject_ch
             .filter { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, raw_subject_path ->
-                asMap(effective_config._steps).runMeg
+                asMap(effective_config._steps).runMeg && !effective_config._recording.room_only
             }
         native_raw_with_qc_ch = native_meg_raw_ch
             .filter { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, raw_subject_path ->
@@ -3226,15 +3278,23 @@ workflow {
                 def rawCovTask = cfgText(effective_config, ['covariance', 'raw_covariance_task_id'], 'emptr')
                 def pairedRawPath = replaceRecordingTaskEntity(origRawPath, rawCovTask)
                 def pairingKey = recordingKey(subjectKey[0], pairedRawPath)
-                tuple(pairingKey, subjectKey, subjectKey[0], output_dir, preproc_dir, fs_subjects_dir, effective_config, sourceDataFile, sourceMode, sourceDataHash, cleanHash)
+                tuple([pairingKey, !!opmMethod(effective_config)], subjectKey, subjectKey[0], output_dir, preproc_dir, fs_subjects_dir, effective_config, sourceDataFile, sourceMode, sourceDataHash, cleanHash)
+            }
+        native_physical_room_ch = native_raw_subject_ch
+            .filter { row -> row[6]._recording.opm_room }
+            .map { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, orig_raw_path ->
+                tuple([recordingKey(dataset_name, orig_raw_path), true], orig_raw_path,
+                      effective_config._recording.raw_input_fingerprint, effective_config._recording.profile_name)
             }
         native_cov_raw_candidates_ch = native_clean_subject_ch
             .map { dataset_name, dataset_dir, output_dir, preproc_dir, fs_subjects_dir, t1_dir, effective_config, orig_raw_path, clean_raw_path, target_mri_subject_id, clean_hash ->
-                tuple(recordingKey(dataset_name, orig_raw_path), clean_raw_path, clean_hash, cfgText(effective_config, ['_recording', 'profile_name'], ''))
+                tuple([recordingKey(dataset_name, orig_raw_path), false], clean_raw_path, clean_hash, cfgText(effective_config, ['_recording', 'profile_name'], ''))
             }
+            .mix(native_physical_room_ch)
         native_cov_raw_inputs_ch = native_cov_raw_requests_ch
             .combine(native_cov_raw_candidates_ch, by: 0)
-            .map { pairingKey, subjectKey, datasetName, output_dir, preproc_dir, fs_subjects_dir, effective_config, sourceDataFile, sourceMode, sourceDataHash, cleanHash, noiseDataFile, noiseInputHash, noiseProfile ->
+            .map { route, subjectKey, datasetName, output_dir, preproc_dir, fs_subjects_dir, effective_config, sourceDataFile, sourceMode, sourceDataHash, cleanHash, noiseDataFile, noiseInputHash, noiseProfile ->
+                def pairingKey = route[0]
                 log.info "Raw covariance pairing: target=${subjectKey}, noise=${pairingKey}, noise_profile=${noiseProfile ?: '<default>'}"
                 tuple(subjectKey, datasetName, output_dir, preproc_dir, fs_subjects_dir, effective_config, sourceDataFile, sourceMode, sourceDataHash, pairingKey, noiseDataFile, noiseInputHash, '', 'not-used', cleanHash, sourceUsesLcmv(effective_config))
             }

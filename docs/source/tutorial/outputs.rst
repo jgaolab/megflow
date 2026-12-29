@@ -235,7 +235,8 @@ Important Sidecar Files
    * - ``bl-cov.fif``
      - Empirical noise covariance from ``epochs`` or ``raw`` mode.
    * - ``noise-cov.fif``
-     - Ad hoc noise covariance from ``mne.make_ad_hoc_cov``. In ``none`` mode,
+     - Ad hoc noise covariance from ``mne.make_ad_hoc_cov`` (projected for
+       HFC/AMM). In ``none`` mode,
        no noise covariance FIF is written.
    * - ``lcmv-data-cov.fif``
      - LCMV data covariance from the exact source Raw/Epochs. This file is not
@@ -298,6 +299,13 @@ For :ref:`opm-source`, also check these files:
   ``opm.spatial_rank``, ``opm.noise_rank`` and ``opm.data_rank`` with
   ``rank.mag``, the shared rank actually passed to the solvers. A lower
   value after ICA or channel selection can be expected. See :ref:`opm-rank`.
+* Check ``opm.noise_covariance_mode``. Both ``epochs`` and ``raw`` write
+  ``bl-cov.fif``; ``ad_hoc`` writes the projected ``noise-cov.fif``.
+  For a paired room, ``opm.empty_room`` identifies the input recording,
+  physical channel count, input and final sampling rates, and the
+  experiment's ICA exclusions. AMM also reports its window count and
+  total number of removed temporal components across those windows.
+  A room used only as an OPM reference has no separate ICA or source output.
 * Do not mix forward, covariance or rank files across runs, even if the
   channel names match. Regenerate older OPM epochs that still contain
   active spatial projections. If any fitted sensor was rejected after the

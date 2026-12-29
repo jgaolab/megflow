@@ -60,19 +60,104 @@ epochs include 0.01–0.4 s. Adapt the **event and time windows** to your task.
   MNE, sLORETA and eLORETA are also available.
 * For **continuous** imaging, change ``source.type`` to ``"raw"``; for LCMV
   specify a continuous data window, e.g. ``tmin = 0.0``, ``tmax = null``.
-  Keep ``covariance.noise_covariance_mode = "epochs"``. This still requires
-  usable noise epochs from the same recording. A rest recording does not
-  automatically provide a scientifically appropriate baseline.
-* **Not supported for OPM:** independent empty-room noise (``"raw"``),
-  ``"ad_hoc"`` or ``"none"``. These modes remain available for ordinary MEG.
-  See :ref:`opm-rank` for rank selection and :ref:`outputs-opm` for checks.
+
+.. _opm-noise:
+
+Choosing a noise model for OPM
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``source.type`` chooses **what to image**. Independently,
+``covariance.noise_covariance_mode`` chooses **where the noise comes from**.
+Both continuous and epoch-based sources accept the following options:
+
+* **Usable baseline in the experiment:** keep ``"epochs"`` (default) as
+  above. The analysis signal has already been projected. Resting data
+  do not automatically provide a noise-only baseline.
+* **Independent empty room:** use ``"raw"`` below. No events are needed for
+  the noise recording. Epoch-based source data still require events.
+* **No suitable noise measurement:** use ``"ad_hoc"`` for an assumed sensor
+  noise model, not an estimate of actual environmental noise. There is no
+  automatic fallback if a measured noise input fails. OPM does not accept
+  ``"none"``, even for LCMV alone.
+
+**Empty room.** Replace the covariance block in the example above. Import
+both files, e.g. ``sub-01_task-rest_run-01_meg.fif`` and
+``sub-01_task-emptr_run-01_meg.fif``. Only the task label changes; set
+``raw_covariance_task_id`` to the label without ``task-``. If you filter tasks,
+include the reference as well.
+
+.. code-block:: groovy
+
+   params {
+     megflow {
+       datasets {
+         OPM {
+           covariance {
+             noise_covariance_mode = "raw"
+             raw_covariance_task_id = "emptr"
+             compute_raw_covariance {
+               method = "empirical"
+               reject = null
+               reject_by_annotation = true
+             }
+           }
+         }
+       }
+     }
+   }
+
+Here ``reject = null`` disables the inherited peak-to-peak cutoff
+(``[mag: 4e-12]``); BAD annotations still exclude affected windows. Review
+the room and set an appropriate rejection limit if needed.
+
+Supply an **unprojected Raw FIF** with the same input sampling rate,
+compatible bandwidth, and every sensor used to fit HFC/AMM. Names may be
+reordered. Coil types, units, positions, orientations and coordinate frames
+must match. A room does not need the participant's head transform. A missing
+or bad fitted channel, including one rejected *after* the fit in the
+experiment, cannot simply be dropped. Refit with a common usable input
+basis or choose another noise model.
+
+MEGFlow reads the room's original file, not a separately cleaned output.
+It reuses the experiment's pre-filter, spatial model, subsequent filtering
+and resampling, reviewed ICA exclusions, and ``epochs.preproc``. AMM temporal
+correlations are estimated on the room itself. Use only ``filter``,
+``notch_filter`` and ``resample`` after HFC/AMM in this mode. There is no
+separate room ICA fit or artifact-detection pass. Review the room's own
+embedded bad channels and BAD annotations; use ``compute_raw_covariance``
+for noise-specific rejection and time limits.
+MEGFlow uses the room's numerical rank before regularization, not the
+spectral shoulder used for same-recording noise epochs. Check
+``opm.noise_rank`` and the shared rank in ``resolved-rank.json``
+(see :ref:`opm-rank`).
+
+**Assumed sensor noise.** This example uses MNE's defaults. To specify the
+physical magnetometer noise standard deviation in tesla, set
+``make_ad_hoc_cov.std.mag`` to a positive value inside ``covariance``.
+
+.. code-block:: groovy
+
+   params {
+     megflow {
+       datasets {
+         OPM {
+           covariance {
+             noise_covariance_mode = "ad_hoc"
+           }
+         }
+       }
+     }
+   }
+
+The saved noise matrix is generally **not diagonal** after projection.
+See :ref:`opm-rank` for the calculation and :ref:`outputs-opm` for checks.
 
 Rank Policy
 -----------
 
 ``rank_policy`` is a processing-level field and defaults to ``"auto"``. It is
 resolved on the exact final experimental Raw or saved Epochs after bad-channel
-exclusion. For empirical ``epochs`` or ``raw`` noise covariance, the target is
+exclusion. Outside :ref:`opm-noise`, for empirical ``epochs`` or ``raw`` noise covariance, the target is
 first restricted to channels shared with the routed noise input. The resolved
 rank dictionary is then the default for covariance estimation and source
 reconstruction. It is written to ``resolved-rank.json`` and routed to source
@@ -107,8 +192,8 @@ Covariance
        covariance.
    * - ``raw_covariance_task_id``
      - ``emptr``
-     - Task entity used to locate the paired ICA-clean noise recording in
-       ``raw`` mode. It is not consulted by other modes.
+     - Task entity used only for ``raw`` noise. This selects the original
+       room FIF for OPM and an ICA-clean recording for ordinary MEG.
    * - ``event_time_shift_sec``
      - ``0.0``
      - Event correction for epoch-based covariance; normally matches epochs.
@@ -151,7 +236,8 @@ The four noise covariance modes have distinct input requirements:
      - None for covariance.
      - ``bl-cov.fif``
    * - ``ad_hoc``
-     - MNE ad hoc sensor variances created from the selected target ``Info``.
+     - MNE sensor variances from the target ``Info``; for OPM, from the
+       physical inputs and then projected into the source channel space.
      - None.
      - ``noise-cov.fif``
    * - ``none``
@@ -176,7 +262,7 @@ data covariance is computed from the exact final source Raw or saved Epochs.
 Minimum-norm-only runs do not compute it. ``resolved-rank.json`` and
 ``covariance-metadata.json`` are written in every source run.
 
-``none`` is intentionally narrow: it requires
+``none`` is unavailable after HFC/AMM. For ordinary MEG it requires
 ``source.source_methods = ["LCMV"]`` and one selected sensor type. For a system
 that contains both magnetometers and gradiometers, set ``source.data_type`` to
 ``"mag"`` or ``"grad"``. If both types must be analyzed together, use
@@ -192,7 +278,7 @@ internally after receiving ``noise_cov=None``. This is distinct from ``ad_hoc``,
 where MEGFlow explicitly calls ``mne.make_ad_hoc_cov`` and saves the resulting
 sensor-type-aware covariance.
 
-For ``noise_covariance_mode: raw``, MEGFlow replaces
+For **non-OPM** ``noise_covariance_mode: raw`` (OPM: see :ref:`opm-noise`), MEGFlow replaces
 ``task-<experimental>`` in the ICA-clean continuous filename with
 ``task-<raw_covariance_task_id>``. The paired task must have been imported and
 processed through ICA. The task id may contain letters, numbers, and hyphens.

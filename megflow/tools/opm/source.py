@@ -26,6 +26,7 @@ class SourceModel:
     channels: list
     operator: np.ndarray
     identity: dict
+    fitted: dict
 
     def project(self, physical):
         basis = mne.pick_channels_forward(physical, include=self.info.ch_names, ordered=True)
@@ -45,7 +46,7 @@ class SourceModel:
         Path(path).with_suffix(".opm.json").write_text(json.dumps(record, indent=2) + "\n")
 
 
-def _check_sensors(info, physical, keep):
+def _check_sensors(info, physical, keep, *, check_head=True):
     sensors = {ch["ch_name"]: ch for ch in physical["chs"]}
     for ch in info["chs"]:
         name = ch["ch_name"]
@@ -53,10 +54,13 @@ def _check_sensors(info, physical, keep):
             continue
         ref = sensors.get(name)
         if (ref is None or ch["coord_frame"] != ref["coord_frame"]
+                or ch["kind"] != ref["kind"] or ch["unit"] != ref["unit"]
                 or ch["coil_type"] != ref["coil_type"]
                 or not np.array_equal(ch["loc"].astype("f4"), ref["loc"].astype("f4"),
                                       equal_nan=True)):
             raise ValueError(f"OPM geometry or channel outside the fitted basis: {name}.")
+    if not check_head:  # An empty room has no participant head transform.
+        return
     a, b = info["dev_head_t"], physical["dev_head_t"]
     if ((a is None) != (b is None)
             or a is not None and not np.allclose(a["trans"], b["trans"], atol=1e-7, rtol=0)):
@@ -100,15 +104,15 @@ def load_source_model(info, preproc_file=None):
     if not 0 < bound <= int(model["rank"]):
         raise ValueError("Invalid OPM spatial rank after channel selection.")
     identity = {k: model["qc"][k] for k in ("id", "method", "model_sha256")}
-    return SourceModel(physical, keep, selected, dict(identity, spatial_rank=bound))
+    return SourceModel(physical, keep, selected, dict(identity, spatial_rank=bound), model)
 
 
 def analysis_model(inst, preproc_file, noise_mode="epochs"):
     """Fail closed for marked data, including direct CLI runs outside Nextflow."""
     model = load_source_model(inst.info, preproc_file)
     if model is not None:
-        if noise_mode != "epochs":
-            raise ValueError("OPM source imaging requires noise_covariance_mode='epochs'.")
+        if noise_mode not in {"epochs", "raw", "ad_hoc"}:
+            raise ValueError("OPM requires noise_covariance_mode='epochs', 'raw' or 'ad_hoc'.")
         if inst.ch_names != model.channels:
             raise ValueError("OPM source inputs must contain fitted magnetometers only.")
         if isinstance(inst, mne.BaseEpochs) and inst.info["projs"]:
@@ -117,8 +121,8 @@ def analysis_model(inst, preproc_file, noise_mode="epochs"):
     return model
 
 
-def empirical_rank(covariance):
-    """Gated shoulder on the empirical standard-deviation spectrum (src_tra).
+def empirical_rank(covariance, *, use_shoulder=True):
+    """Numerical rank, optionally with the src_tra spectral shoulder.
 
     Look for a clear spectral cliff, then take the shoulder BEFORE that cliff.
     Never let an arbitrary slope of the numerical floor choose the rank.
@@ -127,7 +131,7 @@ def empirical_rank(covariance):
     if not len(sigma) or sigma[0] <= 0 or not np.isfinite(sigma).all():
         raise ValueError("OPM covariance has no usable signal for rank estimation.")
     size = int(np.count_nonzero(sigma > sigma[0] * 1e-6))
-    if size < 2:
+    if not use_shoulder or size < 2:
         return size
     spec = np.log10(np.maximum(sigma[:size + 1], sigma[0] * 1e-12))
     drops = -np.diff(spec)
@@ -154,7 +158,7 @@ def check_rank(kwargs, resolved):
                          "and configure rank_policy instead.")
 
 
-def _window_rank(inst, options):
+def _window_rank(inst, options, *, use_shoulder=True):
     # Never infer the signal dimension from shrinkage/diagonal regularisation.
     if isinstance(inst, mne.io.BaseRaw):
         compute = mne.compute_raw_covariance
@@ -163,7 +167,7 @@ def _window_rank(inst, options):
     kwargs = dict(options, rank=None, method="empirical")
     for key in ("method_params", "return_estimators", "cv"):
         kwargs.pop(key, None)
-    return empirical_rank(compute(inst, **kwargs))
+    return empirical_rank(compute(inst, **kwargs), use_shoulder=use_shoulder)
 
 
 def resolve_opm_rank(model, target, noise, policy, noise_options, data_options):
@@ -171,7 +175,14 @@ def resolve_opm_rank(model, target, noise, policy, noise_options, data_options):
     from utils import normalize_rank_policy
     policy = normalize_rank_policy(policy)
     stats = dict(model.identity)
-    stats["noise_rank"] = _window_rank(noise, noise_options)
+    # A positive diagonal physical covariance has rank(A D A.T) = rank(A).
+    if noise is None:
+        stats["noise_rank"] = stats["spatial_rank"]
+    else:
+        # Raw noise is an independent room. A large environmental component
+        # can produce a leading spectral gap without reducing sensor rank.
+        stats["noise_rank"] = _window_rank(
+            noise, noise_options, use_shoulder=not isinstance(noise, mne.io.BaseRaw))
     if data_options is not None:
         stats["data_rank"] = _window_rank(target, data_options)
     else:
@@ -202,6 +213,7 @@ def verify_source_inputs(inst, preproc, mode, forward, rank_file, rank, noise, d
     stats = payload.get("opm") or {}
     if (record != dict(opm.identity, channels=opm.channels, forward_sha256=file_digest(forward))
             or any(stats.get(k) != v for k, v in opm.identity.items())
+            or stats.get("noise_covariance_mode", "epochs") != mode
             or payload.get("channels") != opm.channels
             or not noise or stats.get("noise_sha256") != file_digest(noise)
             or (data and stats.get("data_sha256") != file_digest(data))):

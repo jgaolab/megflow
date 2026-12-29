@@ -604,7 +604,8 @@ The same list works in ``params.megflow.defaults.preproc``, a dataset's
 ``preproc`` or a matching ``recordings`` profile. Each list replaces the
 inherited one. In a mixed MEG corpus, set it only for OPM recordings.
 See :ref:`configuration-opm-denoise` for geometry and :ref:`opm-source`
-for a source-imaging example with dSPM and LCMV.
+for a source-imaging example with dSPM and LCMV. For a separate empty
+room or an assumed noise model, replace just the :ref:`covariance block <opm-noise>`.
 
 .. _example-maxwell-tsss:
 

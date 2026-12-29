@@ -37,13 +37,14 @@ class OPMSourceTests(unittest.TestCase):
         self.clean = self.folder / "trial-clean-raw.fif"
         self.epochs = self.folder / "trial-epo.fif"
 
-    def prepare(self, method):
+    def prepare(self, method, **params):
         raw = recording()
         raw.info["bads"] = ["OPM001"]
         result = {}
         options = dict(method=method)
         if method == "amm":
             options.update(li=3, le=2, corr_lim=1.)
+        options.update(params)
         make_stage(result)({"raw": raw}, options)
         raw.save(self.path, overwrite=True, verbose=False)
         publish_model(self.path, result)
@@ -171,7 +172,8 @@ class OPMSourceTests(unittest.TestCase):
         if config:
             settings.update(config)
         return compute_covariances(
-            noise or self.clean, source or self.epochs, "raw" if source else "epochs",
+            noise or (self.clean if mode == "epochs" else None),
+            source or self.epochs, "raw" if source else "epochs",
             "", self.folder, mode, settings,
             dict(source_methods=options.pop("source_methods", ["dSPM", "LCMV"]), LCMV=dict(
                 data_covariance=dict(method="empirical", tmin=.01,
@@ -200,7 +202,7 @@ class OPMSourceTests(unittest.TestCase):
 
     def test_wrong_rank_unmatched_noise_and_raw_target(self):
         self.prepare("amm")
-        for mode in ("raw", "ad_hoc", "none"):
+        for mode in ("raw", "none"):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "OPM"):
                 self.covariance(mode=mode)
         with self.assertRaisesRegex(ValueError, "rank"):
@@ -213,6 +215,200 @@ class OPMSourceTests(unittest.TestCase):
         recording().save(other, verbose=False)
         with self.assertRaisesRegex(ValueError, "OPM"):
             self.covariance(noise=other)
+
+    def room(self):
+        room = recording()
+        room._data[:40] = np.random.default_rng(132).normal(
+            scale=1e-12, size=(40, room.n_times))
+        room.info["bads"] = ["OPM001"]
+        room.set_annotations(mne.Annotations([4.], [2.], ["BAD_noise"]))
+        room.info["dev_head_t"]["trans"][0, 3] = .014
+        return room.reorder_channels(room.ch_names[::-1])
+
+    def test_empty_room_dominant_noise_mode_is_not_a_rank_cutoff(self):
+        # After post-QC row selection the output basis has full row rank.
+        # One large interference direction does not erase the other sensors.
+        epochs = self.prepare("hfc")
+        epochs.drop_channels(epochs.ch_names[-5:])
+        epochs.save(self.epochs, overwrite=True, verbose=False)
+        room = self.room()
+        room._data[room.ch_names.index("OPM005")] *= 30.
+        path = self.folder / "loud-room-raw.fif"
+        room.save(path, verbose=False)
+        _, _, rank = self.covariance(
+            mode="raw", noise=path, config={"compute_raw_covariance": {"method": "empirical"}})
+        stats = json.loads((self.folder / "resolved-rank.json").read_text())["opm"]
+        self.assertEqual(stats["noise_rank"], len(epochs.ch_names))
+        self.assertEqual(rank["mag"], min(stats["spatial_rank"], stats["data_rank"]))
+
+    def test_empty_room_retains_true_rank_loss_before_regularization(self):
+        self.prepare("hfc")
+        room = self.room()
+        picks = mne.pick_types(room.info, meg="mag", exclude=[])
+        rng = np.random.default_rng(19)
+        room._data[picks] = rng.normal(size=(len(picks), 5)) @ rng.normal(
+            scale=1e-12, size=(5, room.n_times))
+        path = self.folder / "low-rank-room-raw.fif"
+        room.save(path, verbose=False)
+        _, _, rank = self.covariance(
+            mode="raw", noise=path, config={"compute_raw_covariance": {"method": "shrunk"}})
+        stats = json.loads((self.folder / "resolved-rank.json").read_text())["opm"]
+        self.assertEqual(stats["noise_rank"], 5)
+        self.assertEqual(rank, {"mag": 5})
+
+    def test_projected_ad_hoc_keeps_physical_inputs_and_shared_rank(self):
+        for method in ("amm", "hfc"):
+            with self.subTest(method=method):
+                epochs = self.prepare(method)
+                basis = forward_solution.load_source_model(epochs.info, self.path)
+                std = 7.e-14
+                path, _, rank = self.covariance(
+                    mode="ad_hoc", config={"make_ad_hoc_cov": {"std": {"mag": std}}})
+                actual = mne.read_cov(path, verbose=False)
+                self.assertEqual(actual.ch_names, epochs.ch_names)
+                self.assertFalse(actual["diag"])
+                self.assertFalse(actual["projs"])
+                self.assertEqual(path.name, "noise-cov.fif")
+                expected = basis.operator @ (np.eye(len(basis.info.ch_names)) * std**2)
+                expected = expected @ basis.operator.T
+                np.testing.assert_allclose(actual.data, expected, atol=1e-33, rtol=1e-6)
+                meta = json.loads((self.folder / "resolved-rank.json").read_text())["opm"]
+                self.assertEqual(meta["noise_covariance_mode"], "ad_hoc")
+                self.assertEqual(meta["noise_rank"], meta["spatial_rank"])
+                self.assertLessEqual(rank["mag"], meta["noise_rank"])
+                self.assertIn("noise_sha256", meta)
+        for value in (0., -1., float("nan")):
+            with self.assertRaisesRegex(ValueError, "std"):
+                self.covariance(mode="ad_hoc", config={"make_ad_hoc_cov": {"std": {"mag": value}}})
+
+    def test_raw_empty_room_fixed_operator_bad_annotations_and_channel_order(self):
+        from tools.opm.stage import _filter
+        room_file = self.folder / "room-raw.fif"
+        self.room().save(room_file, verbose=False)
+        for method in ("amm", "hfc"):
+            with self.subTest(method=method):
+                epochs = self.prepare(method)
+                basis = forward_solution.load_source_model(epochs.info, self.path)
+                room = mne.io.read_raw_fif(room_file, preload=True, verbose=False)
+                room.pick(basis.info.ch_names)
+                picks = np.arange(len(room.ch_names))
+                _filter(room, picks, .1, None)
+                _filter(room, picks, None, 100.)
+                expected = basis.operator @ room.get_data()
+                room.pick(basis.channels)
+                room._data[:] = expected
+                opts = dict(tmin=1., tmax=24., method="empirical", tstep=.5)
+                noise, _, rank = self.covariance(
+                    mode="raw", noise=room_file, config={"compute_raw_covariance": opts})
+                ref = mne.compute_raw_covariance(room, rank=rank, verbose=False, **opts)
+                actual = mne.read_cov(noise, verbose=False)
+                self.assertEqual(actual.ch_names, epochs.ch_names)
+                self.assertEqual(actual["nfree"], ref["nfree"])
+                self.assertFalse(actual["projs"])
+                np.testing.assert_allclose(actual.data, ref.data, atol=1.e-31, rtol=1.e-6)
+                meta = json.loads((self.folder / "resolved-rank.json").read_text())["opm"]
+                self.assertEqual(meta["noise_covariance_mode"], "raw")
+                self.assertLessEqual(rank["mag"], min(meta["noise_rank"], meta["data_rank"]))
+
+    def test_raw_empty_room_rejects_bad_missing_moved_or_projected_input(self):
+        self.prepare("hfc")
+        room_path = self.folder / "room-raw.fif"
+        # Even a channel excluded at post-QC is required on the input side.
+        for problem in ("missing", "bad", "moved", "projected"):
+            with self.subTest(problem=problem):
+                room = self.room()
+                if problem == "missing":
+                    room.drop_channels(["OPM008"])
+                if problem == "bad":
+                    room.info["bads"].append("OPM008")
+                if problem == "moved":
+                    room.info["chs"][room.ch_names.index("OPM008")]["loc"][0] += .01
+                if problem == "projected":
+                    room = mne.io.read_raw_fif(self.clean, verbose=False)
+                room.save(room_path, overwrite=True, verbose=False)
+                with self.assertRaisesRegex(ValueError, "OPM"):
+                    self.covariance(mode="raw", noise=room_path)
+                self.assertFalse((self.folder / "resolved-rank.json").exists())
+
+    def test_room_replays_ica_and_uses_its_own_amm_temporal_correlations(self):
+        from tools.opm.noise import prepare_empty_room
+        from tools.opm.stage import _filter
+        from tools.opm.amm import apply_amm
+        from run_ica import fit_checked_ica, prepare_ica_input
+        epochs = self.prepare("amm", corr_lim=.13)
+        basis = forward_solution.load_source_model(epochs.info, self.path)
+        room_file = self.folder / "empty-raw.fif"
+        self.room().save(room_file, verbose=False)
+        channels = self.folder / "bads.txt"
+        channels.write_text("OPM001\nOPM008\n")
+        segments = self.folder / "test-annot.fif"
+        mne.Annotations([], [], []).save(segments)
+        raw, _ = prepare_ica_input(self.path, 3, "meg", channels, segments)
+        ica, _ = fit_checked_ica(raw.load_data(), 3, "meg", 7, self.folder / "fit.json")
+        ica_file, exclude_file = self.folder / "test-ica.fif", self.folder / "exclude.txt"
+        ica.save(ica_file)
+        exclude_file.write_text("1\n")
+        config = {"opm_empty_room": {"ica_file": ica_file, "exclude_file": exclude_file}}
+        result, stats = prepare_empty_room(room_file, basis, epochs, config)
+        self.assertEqual(stats["ica_exclude"], [1])
+        self.assertGreater(stats["amm_removed"], 0)
+        # An independent AMM fit on identical geometry, but the room's own
+        # samples. Geometry is read at FIF precision on both sides here.
+        expected = mne.io.read_raw_fif(room_file, preload=True, verbose=False)
+        expected.pick(basis.info.ch_names)
+        picks = np.arange(len(expected.ch_names))
+        _filter(expected, picks, .1, None)
+        _filter(expected, picks, None, 100.)
+        expected, reference = apply_amm(expected, picks, li=3, le=2, corr_lim=.13)
+        self.assertEqual(stats["amm_removed"], sum(w["removed"] for w in reference["windows"]))
+        before = expected.get_data(picks=basis.channels)
+        mne.preprocessing.read_ica(ica_file).apply(expected, exclude=[1])
+        self.assertGreater(np.linalg.norm(result.get_data() - before), 1.e-12)
+        np.testing.assert_allclose(result.get_data(), expected.get_data(picks=basis.channels),
+                                   rtol=2.e-5, atol=1.e-17)
+
+    def test_opm_noise_tags_and_contract_do_not_cross_modes(self):
+        from tools.opm.source import verify_source_inputs
+        epochs = self.prepare("hfc")
+        basis = forward_solution.load_source_model(epochs.info, self.path)
+        self.forward.write_bytes(b"forward")
+        basis.record_forward(self.forward)
+        noise, data, rank = self.covariance(mode="ad_hoc")
+        for mode in ("epochs", "raw"):
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                verify_source_inputs(epochs, self.path, mode, self.forward,
+                                     self.folder / "resolved-rank.json", rank, noise, data)
+        noise, data, rank = self.covariance()
+        rank_file = self.folder / "resolved-rank.json"
+        old = json.loads(rank_file.read_text())
+        del old["opm"]["noise_covariance_mode"]
+        rank_file.write_text(json.dumps(old))
+        self.assertTrue(verify_source_inputs(epochs, self.path, "epochs", self.forward,
+                                             rank_file, rank, noise, data))
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            verify_source_inputs(epochs, self.path, "raw", self.forward,
+                                 rank_file, rank, noise, data)
+
+    def test_room_rejects_incompatible_sampling_bandwidth_and_temporal_recipe(self):
+        self.prepare("amm")
+        room = self.room()
+        room_file = self.folder / "invalid-raw.fif"
+        for key, value, message in (("sfreq", 200., "sampling rate"),
+                                    ("highpass", 3., "bandwidth"),
+                                    ("lowpass", 80., "bandwidth")):
+            item = room.copy()
+            with item.info._unlock():
+                item.info[key] = value
+            item.save(room_file, overwrite=True, verbose=False)
+            with self.assertRaisesRegex(ValueError, message):
+                self.covariance(mode="raw", noise=room_file)
+        room.save(room_file, overwrite=True, verbose=False)
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            self.covariance(mode="raw", noise=room_file,
+                            config={"opm_empty_room": {"steps": [{"maxwell_filter": {}}]}})
+        with self.assertRaisesRegex(ValueError, "sampling rate"):
+            self.covariance(mode="raw", noise=room_file,
+                            config={"analysis_preproc": [{"resample": {"sfreq": 125.}}]})
 
     def test_default_minimum_norm_uses_only_noise_and_keeps_rank_bound(self):
         self.prepare("amm")

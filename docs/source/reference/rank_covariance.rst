@@ -49,7 +49,7 @@ physical lead field. Deleting two columns of ``P`` would lose contributions
 already mixed into the other channels. The original coil geometry is used;
 the AMM fitting rotation is not a new device-to-head transform.
 
-Noise epochs come from the same analysis-ready recording. LCMV uses its
+In ``epochs`` mode noise epochs come from the same analysis-ready recording. LCMV uses its
 own data window. These samples have **already been projected**: MEGFlow
 does not apply ``Pin`` again. It removes the already active OPM SSP metadata
 on the analysis instance before epoching. When post-QC excludes a fitted
@@ -58,18 +58,35 @@ from recomputing a different projector on the remaining sensors. The
 original preprocessing FIF is not modified. This is a fixed spatial correction only: windowed
 AMM temporal removal and ICA cleaning remain in the samples, not in ``P``.
 
+Two other :ref:`OPM noise choices <opm-noise>` share the same output basis:
+
+* **Independent room** (``raw``): align the original sensors to
+  ``good_ch_names``, apply the experiment's filters and fixed ``P``, recompute
+  any AMM temporal rejection on the room, and reuse the experimental ICA
+  solution and exclusions. Select rows in target order only afterwards.
+  Estimate the noise covariance on these samples. Do **not** project this
+  covariance again or use a spatial model independently fitted to the room.
+* **Ad hoc** (``ad_hoc``): let ``D`` be the diagonal matrix of MNE sensor
+  variances on **all** fitted inputs. With ``A = S P``, the noise covariance is
+  ``A D Aᵀ``. It models the fixed spatial transform, not temporal cleaning
+  or ICA. Its rank bound is the row rank of ``A``; no empirical noise window
+  is estimated.
+
 For ``rank_policy = "auto"``, the shared rank is bounded by:
 
 * the numerical row rank of ``S P``;
-* the estimated effective rank of the empirical noise window;
+* the estimated effective rank of the empirical noise window, when present;
 * the estimated effective rank of the LCMV data window, or the empirical
   target rank for minimum-norm-only runs.
 
 Window estimates use the square roots of empirical covariance singular
-values before regularization. A gated spectral shoulder selects a lower
-dimension when there is a clear drop (ratio 3); otherwise the numerical
-rank is used. The relative precision floor is 1e-6. This is an effective
-rank estimate, not a fixed component count. Inspect the covariance spectra.
+values before regularization, with a relative precision floor of 1e-6.
+For **independent empty-room noise**, MEGFlow counts the directions above
+this floor. A dominant environmental component can create a large gap at
+the top of the spectrum without eliminating the remaining directions.
+For same-recording noise epochs and the LCMV data window, a gated spectral
+shoulder selects a lower dimension when there is a clear drop (ratio 3);
+otherwise the numerical rank is used. Inspect the covariance spectra.
 An explicit ``[mag: N]`` or ``[meg: N]`` must be positive and within the
 shared limit. Do not set ``"full"``, ``"info"`` or conflicting function-level
 rank overrides for OPM. See :ref:`opm-source` for configuration.
@@ -174,10 +191,11 @@ window. They are different matrices and are controlled independently.
      - ``bl-cov.fif``
    * - ``raw``
      - Computes empirical covariance from a paired continuous noise recording.
-     - ``raw_covariance_task_id`` clean Raw.
+     - ``raw_covariance_task_id`` clean Raw (original room FIF for OPM).
      - ``bl-cov.fif``
    * - ``ad_hoc``
-     - Calls ``mne.make_ad_hoc_cov`` with the exact target ``Info``.
+     - Calls ``mne.make_ad_hoc_cov`` on the target, or on all physical
+       OPM inputs followed by spatial projection.
      - None.
      - ``noise-cov.fif``
    * - ``none``
@@ -200,7 +218,7 @@ recording:
      - Baseline epochs or the paired continuous noise recording.
    * - ``noise-cov.fif``
      - ``ad_hoc`` noise mode
-     - The exact selected target ``Info``.
+     - The selected target ``Info``, or the fitted OPM sensor basis and operator.
    * - ``lcmv-data-cov.fif``
      - LCMV only
      - The exact final experimental Raw or saved Epochs selected by
@@ -228,7 +246,7 @@ its intended ``tmin`` and ``tmax``. Use ``0.0`` and ``null`` to estimate one
 covariance over the full usable recording, or select validated windows when the
 recording is nonstationary.
 
-Minimum-norm methods require a noise covariance, so ``none`` is valid only
+Minimum-norm methods and OPM require noise covariance, so ``none`` is valid only for non-OPM data
 when ``source.source_methods`` is exactly ``["LCMV"]``. The LCMV data
 covariance remains required in this mode. Because MNE cannot combine sensor
 types without a noise covariance for whitening, the selected source input must
@@ -250,7 +268,8 @@ must not be interpreted as empirically noise calibrated. In contrast,
 the source task.
 
 With ``covariance.visualize = true``, ad hoc noise covariance is displayed as a
-diagonal matrix in ``noise_cov.png``, with a spectrum of square-root singular
+matrix (diagonal for ordinary MEG, projected for OPM) in ``noise_cov.png``,
+with a spectrum of square-root singular
 values in sensor units in ``noise_cov_spectra.png``. These plots describe the
 assumed noise model, not measured noise. MEGFlow expands a copy of the diagonal
 representation for plotting; ``noise-cov.fif`` and the covariance used by source
@@ -368,6 +387,10 @@ For ``covariance.noise_covariance_mode = "raw"``, pairing uses
 file's ``task-...`` entity and requires all other recording entities to match.
 The current-run noise output is a channel dependency, so scheduling cannot
 silently select an old file from a previous run.
+
+For HFC/AMM use :ref:`opm-noise`: the original room is routed directly to
+each experiment and must cover the full fitted basis. The following
+common-channel and independent ICA rules apply to **non-OPM** data only.
 
 The experimental and noise inputs are restricted to their common good channels
 in experimental-channel order. The default rank is resolved from the

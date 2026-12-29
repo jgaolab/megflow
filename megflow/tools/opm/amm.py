@@ -64,6 +64,21 @@ def apply_amm(raw, good, *, li=9, le=2, window=10., corr_lim=.98):
         raise ValueError("AMM window is too short; increase window or use corr_lim=1.")
     loc = np.array([raw.info["chs"][i]["loc"] for i in good])
     model = spatial_model(loc[:, :3], loc[:, 9:12], li, le)
+    model["windows"] = apply_amm_windows(raw, good, model, width, corr_lim)
+    # These SSPs represent the external space only. Pin is saved separately.
+    names = [raw.ch_names[i] for i in good]
+    for i, vector in enumerate(model["external"].T):
+        vector = vector / np.linalg.norm(vector)
+        proj = mne.Projection(
+            active=True, desc=f"AMM: external {i + 1}",
+            data=dict(col_names=names, nrow=1, ncol=len(good), row_names=None,
+                      data=vector[None, :]))
+        raw.info["projs"].append(proj)
+    return raw, model
+
+
+def apply_amm_windows(raw, good, model, width, corr_lim):
+    """Reuse a fixed spatial model but estimate CCA on this recording only."""
     windows = []
     starts, stops = _annotations_starts_stops(raw, ("edge", "bad_acq_skip"), invert=True)
     for left, right in zip(starts, stops):
@@ -77,14 +92,4 @@ def apply_amm(raw, good, *, li=9, le=2, window=10., corr_lim=.98):
             windows.append(dict(start=start, stop=stop, status=status, removed=n))
     if not windows:
         raise ValueError("No valid acquisition intervals for AMM.")
-    model["windows"] = windows
-    # These SSPs represent the external space only. Pin is saved separately.
-    names = [raw.ch_names[i] for i in good]
-    for i, vector in enumerate(model["external"].T):
-        vector = vector / np.linalg.norm(vector)
-        proj = mne.Projection(
-            active=True, desc=f"AMM: external {i + 1}",
-            data=dict(col_names=names, nrow=1, ncol=len(good), row_names=None,
-                      data=vector[None, :]))
-        raw.info["projs"].append(proj)
-    return raw, model
+    return windows

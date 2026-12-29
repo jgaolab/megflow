@@ -277,8 +277,8 @@ def compute_covariances(
             f"{sorted(NOISE_COVARIANCE_MODES)}; got {noise_covariance_mode!r}."
         )
     data_type = source_config.get("data_type", "meg")
-    if opm_preproc_file and noise_covariance_mode != "epochs":
-        raise CovarianceConfigurationError("OPM requires noise_covariance_mode='epochs'.")
+    if opm_preproc_file and noise_covariance_mode == "none":
+        raise CovarianceConfigurationError("OPM source imaging requires a noise covariance.")
     needs_lcmv = _source_uses_lcmv(source_config)
     if noise_covariance_mode == "none":
         methods = normalize_source_methods(source_config.get("source_methods"))
@@ -303,7 +303,12 @@ def compute_covariances(
                 "noise_covariance_mode='ad_hoc'."
             )
     noise = None
-    if noise_covariance_mode in {"raw", "epochs"}:
+    room_stats = None
+    if opm and noise_covariance_mode == "raw":
+        from tools.opm.noise import prepare_empty_room
+        noise, room_stats = prepare_empty_room(noise_data_file, opm, target, covariance_config)
+        common_channels = list(opm.channels)
+    elif noise_covariance_mode in {"raw", "epochs"}:
         _, noise = _prepare_noise_input(
             noise_data_file,
             noise_covariance_mode,
@@ -328,9 +333,12 @@ def compute_covariances(
     if opm:
         resolved_rank, opm_stats = resolve_opm_rank(
             opm, target, noise, policy,
-            _noise_covariance_kwargs(noise_covariance_mode, covariance_config, {}),
+            _noise_covariance_kwargs(noise_covariance_mode, covariance_config, {}) if noise is not None else None,
             _lcmv_data_covariance_kwargs(source_config, {}) if needs_lcmv else None,
         )
+        opm_stats["noise_covariance_mode"] = noise_covariance_mode
+        if room_stats is not None:
+            opm_stats["empty_room"] = room_stats
     else:
         resolved_rank = resolve_rank_policy(target, policy, config_name="rank_policy")
     logger.info(
@@ -339,7 +347,7 @@ def compute_covariances(
         source_data_file,
         len(common_channels),
     )
-    if noise_covariance_mode == "raw":
+    if noise_covariance_mode == "raw" and not opm:
         noise_empirical_rank = resolve_rank_policy(
             noise, "auto", config_name="raw noise empirical rank"
         )
@@ -363,6 +371,8 @@ def compute_covariances(
             noise_covariance = mne.compute_raw_covariance(noise, **noise_kwargs)
         else:
             noise_covariance = mne.compute_covariance(noise, **noise_kwargs)
+        if opm and noise_covariance.ch_names != opm.channels:
+            raise CovarianceConfigurationError("OPM noise covariance changed the fitted output channels.")
         noise_path = empirical_noise_path
         _save_covariance_atomic(noise_covariance, noise_path)
         if opm:
@@ -378,9 +388,15 @@ def compute_covariances(
             raise CovarianceConfigurationError(
                 "covariance.make_ad_hoc_cov.info is workflow-owned."
             )
-        noise_covariance = mne.make_ad_hoc_cov(target.info, **ad_hoc_kwargs)
+        if opm:
+            from tools.opm.noise import projected_ad_hoc
+            noise_covariance = projected_ad_hoc(opm, ad_hoc_kwargs)
+        else:
+            noise_covariance = mne.make_ad_hoc_cov(target.info, **ad_hoc_kwargs)
         noise_path = ad_hoc_noise_path
         _save_covariance_atomic(noise_covariance, noise_path)
+        if opm:
+            opm_stats["noise_sha256"] = file_digest(noise_path)
         if visualize:
             _visualize_covariance(
                 noise_covariance, target.info, output_dir, "noise_cov"
@@ -417,6 +433,8 @@ def compute_covariances(
         data_covariance = mne.compute_raw_covariance(target, **data_kwargs)
     else:
         data_covariance = mne.compute_covariance(target, **data_kwargs)
+    if opm and data_covariance.ch_names != opm.channels:
+        raise CovarianceConfigurationError("OPM data covariance changed the fitted output channels.")
     _save_covariance_atomic(data_covariance, data_covariance_path)
     if opm:
         opm_stats["data_sha256"] = file_digest(data_covariance_path)
