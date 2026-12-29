@@ -723,6 +723,16 @@ trace.enabled = false
         self.assertIn("parse_shipped_configs", ci_body)
         self.assertIn("parse_shipped_configs", full_body)
 
+    def test_validation_retries_do_not_cancel_newer_pushes(self):
+        workflow = VALIDATION_WORKFLOW.read_text(encoding="utf-8")
+        concurrency = workflow.split("\nconcurrency:", 1)[1].split("\njobs:", 1)[0]
+        self.assertIn(
+            "group: validation-${{ github.workflow }}-${{ github.event_name }}-"
+            "${{ github.run_attempt == '1' && github.ref || github.run_id }}",
+            concurrency,
+        )
+        self.assertIn("cancel-in-progress: true", concurrency)
+
     def test_installer_validation_jobs_are_native_and_nonduplicated(self):
         workflow = VALIDATION_WORKFLOW.read_text(encoding="utf-8")
         runner = VALIDATION_RUNNER.read_text(encoding="utf-8")

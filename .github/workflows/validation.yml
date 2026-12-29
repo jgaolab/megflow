@@ -14,7 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: validation-${{ github.workflow }}-${{ github.ref }}
+  # Supersede older pushes on a ref, but isolate retries and manual checks.
+  group: validation-${{ github.workflow }}-${{ github.event_name }}-${{ github.run_attempt == '1' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
